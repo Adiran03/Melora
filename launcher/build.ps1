@@ -1,4 +1,4 @@
-param([string]$Package)
+param([string]$Package, [ValidatePattern('^\d+\.\d+\.\d+$')][string]$AppVersion = '0.1.2')
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
@@ -43,7 +43,19 @@ try {
     $arguments = @('/nologo', '/platform:x64', '/target:winexe', '/optimize+', "/win32icon:$appIcon",
         "/out:$appExe", '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll',
         "/reference:$core", "/reference:$forms", $source)
-    & $compiler @arguments
+    $versionSource = Join-Path ([IO.Path]::GetTempPath()) "Melora-Version-$([guid]::NewGuid()).cs"
+    try {
+        $attributes = @"
+using System.Reflection;
+[assembly: AssemblyVersion("$AppVersion.0")]
+[assembly: AssemblyFileVersion("$AppVersion.0")]
+[assembly: AssemblyInformationalVersion("$AppVersion")]
+"@
+        [IO.File]::WriteAllText($versionSource, $attributes)
+        & $compiler @arguments $versionSource
+    } finally {
+        Remove-Item -LiteralPath $versionSource
+    }
     if ($LASTEXITCODE -ne 0) { throw "Unable to compile Melora.exe ($LASTEXITCODE)" }
     Write-Host "Built $appExe"
 } finally {

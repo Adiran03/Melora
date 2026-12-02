@@ -11,7 +11,7 @@
             if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
         } catch {}
     </script>
-    <link rel="stylesheet" href="/static/style.css?v=54">
+    <link rel="stylesheet" href="/static/style.css?v=57">
 </head>
 <body>
     <header class="top-nav">
@@ -27,7 +27,6 @@
         </nav>
 
         <div class="top-right-slot">
-            <button id="top-back-player-btn" class="mini-icy-btn hidden">К плееру</button>
             <button id="theme-btn" class="theme-btn" type="button" aria-label="Включить тёмную тему" title="Включить тёмную тему">
                 <svg class="ico theme-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.9 13A9 9 0 1 1 11 3.1 7 7 0 0 0 20.9 13Z"/></svg>
                 <svg class="ico theme-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg>
@@ -36,17 +35,24 @@
     </header>
 
     <main class="center-stage">
+        <div class="beat-light" id="beat-light" aria-hidden="true"></div>
         <div class="player-hero">
+            <button id="hero-cover-btn" class="turntable" type="button" aria-label="Открыть очередь" title="Открыть очередь"></button>
             <div class="player-details">
                 <div class="track-header">
-                    <h1 class="center-title" id="center-title">Загружаем твою волну...</h1>
-                    <p id="wave-basis" class="wave-basis hidden"></p>
-                    <div class="center-artist" id="center-artist" title="Открыть карточку артиста">Melora</div>
+                    <h1 class="center-title" id="center-title">Загружаем волну…</h1>
+                    <button class="center-artist" id="center-artist" type="button" title="Открыть карточку артиста" disabled>Melora</button>
+                </div>
+
+                <div class="seek-row hero-seek">
+                    <span id="hero-cur-time" class="time-num">0:00</span>
+                    <input type="range" id="hero-seek-bar" aria-label="Позиция воспроизведения" class="icy-slider" value="0" min="0" max="100" step="0.1" disabled>
+                    <span id="hero-tot-time" class="time-num">0:00</span>
                 </div>
 
                 <div class="hero-circles">
                     <button id="prev-btn" class="circle-ctrl side-circle" title="Предыдущий (←)">
-                        <svg class="ico" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+                        <svg class="ico ico-fill" viewBox="0 0 24 24"><path d="M5 5h2.5v14H5zM19 4.5v15L8.5 12z"/></svg>
                     </button>
 
                     <button id="play-pause-btn" class="circle-ctrl main-circle" title="Пауза / Старт (Пробел)">
@@ -54,7 +60,7 @@
                     </button>
 
                     <button id="next-btn" class="circle-ctrl side-circle" title="Следующий (→)">
-                        <svg class="ico" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+                        <svg class="ico ico-fill" viewBox="0 0 24 24"><path d="M16.5 5H19v14h-2.5zM5 4.5 15.5 12 5 19.5z"/></svg>
                     </button>
                 </div>
 
@@ -80,10 +86,8 @@
                         <span>Выйти из поиска</span>
                     </button>
                 </div>
+                <p id="wave-basis" class="wave-basis hidden"></p>
             </div>
-            <button id="hero-cover-btn" class="hero-cover" type="button" aria-label="Открыть очередь">
-                <img id="hero-cover-img" alt="" src="/static/cover-placeholder.svg">
-            </button>
         </div>
     </main>
 
@@ -101,11 +105,6 @@
             </div>
         </div>
 
-        <div id="search-modes" class="search-modes hidden" role="group" aria-label="Тип поиска">
-            <button class="pl-chip" type="button" data-search-kind="tracks" aria-pressed="true">Песни</button>
-            <button class="pl-chip" type="button" data-search-kind="artists" aria-pressed="false">Артисты</button>
-        </div>
-
         <div id="standard-view">
             <div id="playlists-chips" class="playlists-chips hidden"></div>
 
@@ -120,39 +119,45 @@
         <div id="artist-profile-view" class="artist-profile-view hidden">
             <div class="artist-hero-banner">
                 <img id="ap-photo" src="/static/cover-placeholder.svg" alt="">
-                <div class="artist-hero-grad"></div>
                 <div class="artist-hero-info">
-                    <div class="ap-badge">ИСПОЛНИТЕЛЬ</div>
                     <h1 id="ap-name" class="ap-name">Артист</h1>
-                    <div class="ap-meta-row">
-                        <span id="ap-subs" class="ap-subs"></span>
-                        <button id="ap-play-all-btn" class="ap-play-btn">▶ Слушать популярное</button>
-                    </div>
+                    <p id="ap-subs" class="ap-subs"></p>
+                    <button id="ap-play-all-btn" class="ap-play-btn" type="button">
+                        <svg class="ico ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>Слушать
+                    </button>
                 </div>
+                <div class="turntable artist-turntable" id="artist-turntable" aria-hidden="true"></div>
             </div>
 
-            <div class="ap-section">
-                <div class="block-label">ПОПУЛЯРНЫЕ ПЕСНИ</div>
-                <div id="ap-songs-list" class="tracks-container"></div>
+            <div class="ap-catalog">
+                <section class="ap-section">
+                    <div class="ap-section-head">
+                        <h2>Популярные треки</h2>
+                        <button class="ap-more hidden" type="button" data-expand="ap-songs-list" data-label="Все треки" aria-controls="ap-songs-list" aria-expanded="false">Все треки</button>
+                    </div>
+                    <div id="ap-songs-list" class="tracks-container"></div>
+                </section>
+                <section class="ap-section" id="ap-albums-section">
+                    <div class="ap-section-head">
+                        <h2>Релизы</h2>
+                        <button class="ap-more hidden" type="button" data-expand="ap-albums-grid" data-label="Все релизы" aria-controls="ap-albums-grid" aria-expanded="false">Все релизы</button>
+                    </div>
+                    <div id="ap-albums-grid" class="albums-grid"></div>
+                </section>
             </div>
 
-            <div class="ap-section" id="ap-albums-section">
-                <div class="block-label">АЛЬБОМЫ И РЕЛИЗЫ</div>
-                <div id="ap-albums-grid" class="albums-grid"></div>
-            </div>
-
-            <div class="ap-section" id="ap-similar-section">
-                <div class="block-label">ПОХОЖИЕ АРТИСТЫ</div>
+            <section class="ap-section" id="ap-similar-section">
+                <div class="ap-section-head"><h2>Похожие артисты</h2></div>
                 <div id="ap-similar-row" class="artists-row"></div>
-            </div>
+            </section>
         </div>
     </section>
 
     <footer class="bottom-dock">
-        <div class="dock-cover" id="dock-cover-btn" title="Открыть очередь">
+        <button type="button" class="dock-cover" id="dock-cover-btn" title="Открыть очередь" aria-label="Открыть очередь">
             <img id="cover-img" src="/static/cover-placeholder.svg" alt="Обложка">
             <div class="cover-overlay-hint">Очередь</div>
-        </div>
+        </button>
 
         <div class="dock-progress-zone">
             <div class="dock-transport">
@@ -221,7 +226,19 @@
 
     <div id="hud-toast" role="status" class="hud-toast hidden"></div>
 
+    <template id="turntable-template">
+        <span class="deck-platter" aria-hidden="true">
+            <span class="deck-rotor">
+                <img class="deck-art deck-art-front" src="/static/cover-placeholder.svg" alt="">
+                <img class="deck-art" alt="">
+                <span class="deck-grooves"></span>
+            </span>
+            <span class="deck-spindle"></span>
+        </span>
+        <span class="deck-arm" aria-hidden="true"><i></i></span>
+        <span class="deck-pivot" aria-hidden="true"></span>
+    </template>
     <audio id="audio-player" preload="none"></audio>
-    <script src="/static/app.js?v=55"></script>
+    <script src="/static/app.js?v=57"></script>
 </body>
 </html>

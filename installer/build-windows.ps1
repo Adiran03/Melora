@@ -1,7 +1,7 @@
 param(
     [string]$Python = 'python',
     [string]$Iscc = 'ISCC.exe',
-    [string]$Version = '0.1.0',
+    [string]$Version = '0.1.2',
     [string]$BuildPath,
     [string]$OutputPath,
     [string]$WebViewSdk,
@@ -36,7 +36,7 @@ New-Item -ItemType Directory -Force -Path "$native\launcher", "$native\static" |
 Copy-Item -LiteralPath "$project\launcher\build.ps1", "$project\launcher\MeloraLauncher.cs" -Destination "$native\launcher"
 Copy-Item -LiteralPath "$project\static\melora.ico" -Destination "$native\static"
 if ($WebViewSdk) { $WebViewSdk = (Resolve-Path -LiteralPath $WebViewSdk).Path }
-& "$native\launcher\build.ps1" -Package $WebViewSdk
+& "$native\launcher\build.ps1" -Package $WebViewSdk -AppVersion $Version
 Copy-Item -LiteralPath "$native\Melora.exe" -Destination $payload
 Copy-Item -LiteralPath "$native\launcher" -Destination "$payload\launcher" -Recurse
 Remove-Item -LiteralPath "$payload\launcher\build.ps1", "$payload\launcher\MeloraLauncher.cs"

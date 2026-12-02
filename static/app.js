@@ -23,6 +23,7 @@ let activePlaylistId = null;
 let trackForPlaylist = null;
 let volumeLevel = 0.8;
 let unmutedVolume = volumeLevel;
+audio.volume = volumeLevel;
 let isDraggingSeek = false;
 let playRequestId = 0;
 let recoveryAttempts = 0;
@@ -42,7 +43,6 @@ let waveAdvance;
 let waveBasis = "";
 let queueVisible = false;
 const heardInWave = new Set();
-let searchKind = "tracks";
 let viewRequestId = 0;
 
 let hudTimeout = null;
@@ -75,19 +75,141 @@ themeButton.addEventListener("click", () => {
     try { localStorage.setItem("muzon-theme", theme); } catch {}
 });
 
-const playerCovers = ["cover-img", "hero-cover-img"].map(id => document.getElementById(id));
-for (const cover of playerCovers) {
-    cover.addEventListener("error", () => {
-        if (cover.getAttribute("src") !== placeholderCover) cover.src = placeholderCover;
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const beatLight = document.getElementById("beat-light");
+let beatContext;
+let beatAnalyser;
+let playbackGain;
+let beatBins;
+let beatFrame = 0;
+let lastBeatSample = 0;
+let bassAverage = 0;
+let beatLevel = 0;
+
+async function enableBeatLight() {
+    if (reducedMotion.matches || !window.AudioContext) return;
+    try {
+        beatContext ??= new AudioContext();
+        if (beatContext.state !== "running") await beatContext.resume();
+        if (!beatAnalyser && beatContext.state === "running") {
+            const analyser = beatContext.createAnalyser();
+            const gain = beatContext.createGain();
+            analyser.fftSize = 1024;
+            analyser.smoothingTimeConstant = 0.62;
+            gain.gain.value = volumeLevel;
+            gain.connect(analyser);
+            analyser.connect(beatContext.destination);
+            beatContext.createMediaElementSource(audio).connect(gain);
+            playbackGain = gain;
+            audio.volume = 1;
+            beatAnalyser = analyser;
+            beatBins = new Uint8Array(analyser.frequencyBinCount);
+        }
+        syncBeatLight(playbackWanted && !audio.paused && !audio.ended && !buffering);
+    } catch {
+        // The native player can still play if the visualizer isn't available.
+    }
+}
+
+function sampleBeat(time) {
+    if (time - lastBeatSample >= 32) {
+        lastBeatSample = time;
+        beatAnalyser.getByteFrequencyData(beatBins);
+        const upper = Math.ceil(195 * beatAnalyser.fftSize / beatContext.sampleRate);
+        let bass = 0;
+        for (let bin = 1; bin <= upper; bin++) bass += beatBins[bin];
+        bass /= 255 * upper;
+        bassAverage += (bass - bassAverage) * 0.09;
+        const pulse = Math.max(0, bass - bassAverage) * 2.4 + bass * 0.14;
+        beatLevel = Math.min(1, Math.max(pulse, beatLevel * 0.86));
+        beatLight.style.setProperty("--beat-level", beatLevel.toFixed(3));
+    }
+    beatFrame = requestAnimationFrame(sampleBeat);
+}
+
+function syncBeatLight(playing) {
+    if (playing && volumeLevel > 0 && beatAnalyser && !reducedMotion.matches) {
+        if (!beatFrame) beatFrame = requestAnimationFrame(sampleBeat);
+    } else if (beatFrame) {
+        cancelAnimationFrame(beatFrame);
+        beatFrame = 0;
+        bassAverage = 0;
+        beatLevel = 0;
+        beatLight.style.removeProperty("--beat-level");
+    }
+}
+
+reducedMotion.addEventListener("change", () => {
+    if (reducedMotion.matches) syncBeatLight(false);
+    else if (playbackWanted) enableBeatLight();
+});
+const dockCover = document.getElementById("cover-img");
+const artistPhoto = document.getElementById("ap-photo");
+for (const image of [dockCover, artistPhoto]) {
+    image.addEventListener("error", () => {
+        if (image.getAttribute("src") !== placeholderCover) image.src = placeholderCover;
     });
 }
 
+function createTurntable(id) {
+    const table = document.getElementById(id);
+    table.append(document.getElementById("turntable-template").content.cloneNode(true));
+    const rotor = table.querySelector(".deck-rotor");
+    let front = rotor.querySelector(".deck-art-front");
+    let back = rotor.querySelector(".deck-art:not(.deck-art-front)");
+    let requested = placeholderCover;
+    let displayed = placeholderCover;
+    return {
+        setPlaying(playing) {
+            table.classList.toggle("is-spinning", playing);
+        },
+        async setArtwork(artwork) {
+            if (requested === artwork) return;
+            requested = artwork;
+            if (displayed === artwork) return;
+            const image = new Image();
+            image.alt = "";
+            image.src = artwork;
+            try {
+                await image.decode();
+            } catch {
+                image.src = placeholderCover;
+                await image.decode().catch(() => {});
+            }
+            if (requested !== artwork || displayed === artwork) return;
+            front.getAnimations().forEach(animation => animation.cancel());
+            back.replaceWith(image);
+            front.classList.remove("deck-art-front");
+            image.className = "deck-art deck-art-front";
+            back = front;
+            front = image;
+            displayed = artwork;
+            if (!reducedMotion.matches) {
+                image.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 540, easing: "ease-in-out" });
+            }
+        }
+    };
+}
+
+const mainDeck = createTurntable("hero-cover-btn");
+const artistDeck = createTurntable("artist-turntable");
+let featuredArtist = null;
+let displayedTrack;
+
+function syncArtistDeck(playing) {
+    if (!featuredArtist) return;
+    const sameArtist = currentTrack && (featuredArtist.id && featuredArtist.id === currentTrack.artist_id ||
+        (currentTrack.artist || "").split(",")[0].trim().toLowerCase() === featuredArtist.name);
+    artistDeck.setArtwork(sameArtist && currentTrack.thumbnail || featuredArtist.artwork);
+    artistDeck.setPlaying(Boolean(sameArtist && playing));
+}
+
 function setPlayerCover(artwork) {
-    for (const cover of playerCovers) {
-        if (cover.dataset.artwork === artwork) continue;
-        cover.dataset.artwork = artwork;
-        cover.src = artwork;
+    if (dockCover.dataset.artwork !== artwork) {
+        dockCover.dataset.artwork = artwork;
+        dockCover.src = artwork;
     }
+    mainDeck.setArtwork(artwork);
 }
 
 function esc(str) {
@@ -191,23 +313,36 @@ function prefetchQueueWindow(idx) {
     }
 }
 
-const seekBar = document.getElementById("seek-bar");
+const seekControls = [
+    ["seek-bar", "cur-time", "tot-time"],
+    ["hero-seek-bar", "hero-cur-time", "hero-tot-time"]
+].map(ids => ids.map(id => document.getElementById(id)));
 
-if (seekBar) {
-    seekBar.disabled = true;
-    seekBar.addEventListener("input", () => {
+function setSeekDisplay(percent, elapsed, duration, enabled) {
+    for (const [slider, current, total] of seekControls) {
+        slider.value = percent;
+        slider.style.setProperty("--seek-fill", `${percent}%`);
+        slider.disabled = !enabled;
+        current.textContent = elapsed;
+        total.textContent = duration;
+    }
+}
+
+for (const [slider] of seekControls) {
+    slider.disabled = true;
+    slider.addEventListener("input", () => {
         if (!Number.isFinite(audio.duration)) return;
         isDraggingSeek = true;
-        const preview = Number(seekBar.value) * audio.duration / 100;
-        document.getElementById("cur-time").textContent = fmtTime(preview);
+        const percent = Number(slider.value);
+        setSeekDisplay(percent, fmtTime(percent * audio.duration / 100), fmtTime(audio.duration), true);
     });
-    seekBar.addEventListener("change", () => {
+    slider.addEventListener("change", () => {
         isDraggingSeek = false;
         if (Number.isFinite(audio.duration)) {
-            audio.currentTime = Number(seekBar.value) * audio.duration / 100;
+            audio.currentTime = Number(slider.value) * audio.duration / 100;
         }
     });
-    seekBar.addEventListener("pointercancel", () => {
+    slider.addEventListener("pointercancel", () => {
         isDraggingSeek = false;
         updateProgress();
     });
@@ -215,13 +350,8 @@ if (seekBar) {
 
 function updateProgress() {
     if (isDraggingSeek || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
-    const canSeek = audio.seekable.length > 0;
-    if (seekBar) {
-        seekBar.disabled = !canSeek;
-        seekBar.value = audio.currentTime * 100 / audio.duration;
-    }
-    document.getElementById("cur-time").textContent = fmtTime(audio.currentTime);
-    document.getElementById("tot-time").textContent = fmtTime(audio.duration);
+    setSeekDisplay(audio.currentTime * 100 / audio.duration, fmtTime(audio.currentTime),
+        fmtTime(audio.duration), audio.seekable.length > 0);
 }
 
 function cancelPlaybackTimer() {
@@ -268,6 +398,7 @@ function watchBuffering() {
 function playAudio() {
     const request = playRequestId;
     playbackWanted = true;
+    enableBeatLight();
     watchBuffering();
     audio.play().catch(error => {
         if (request !== playRequestId || !playbackWanted || error.name === "AbortError") return;
@@ -310,6 +441,7 @@ audio.addEventListener("waiting", watchBuffering);
 audio.addEventListener("seeking", watchBuffering);
 audio.addEventListener("ended", () => {
     cancelPlaybackTimer();
+    updateAllPlayerUI();
     if (playbackWanted) nextTrack();
 });
 audio.addEventListener("pause", updateAllPlayerUI);
@@ -338,6 +470,13 @@ function updateAllPlayerUI() {
     const centerPlayBtn = document.getElementById("play-pause-btn");
     const dockPlayBtn = document.getElementById("dock-play-btn");
     const likeBtn = document.getElementById("like-btn");
+    const artistButton = document.getElementById("center-artist");
+    const isPlaying = !audio.paused && !!audio.src && !audio.ended;
+    const spinning = Boolean(currentTrack && playbackWanted && isPlaying && !buffering);
+    mainDeck.setPlaying(spinning);
+    syncBeatLight(spinning);
+    syncArtistDeck(spinning);
+    artistButton.disabled = !currentTrack;
 
     if (!currentTrack) {
         for (const button of [centerPlayBtn, dockPlayBtn]) {
@@ -353,10 +492,8 @@ function updateAllPlayerUI() {
         document.getElementById("center-artist").textContent = "Melora";
         document.getElementById("dock-title").textContent = "Melora";
         document.getElementById("dock-artist").textContent = "Выбери трек";
-        document.getElementById("cur-time").textContent = "0:00";
-        document.getElementById("tot-time").textContent = "0:00";
-        seekBar.disabled = true;
-        seekBar.value = 0;
+        displayedTrack = null;
+        setSeekDisplay(0, "0:00", "0:00", false);
         if ("mediaSession" in navigator) {
             navigator.mediaSession.metadata = null;
             navigator.mediaSession.playbackState = "none";
@@ -364,7 +501,6 @@ function updateAllPlayerUI() {
         return;
     }
 
-    const isPlaying = !audio.paused && !!audio.src;
     const iconHtml = buffering ? SVG.loader : isPlaying ? SVG.pause : SVG.play;
     for (const button of [centerPlayBtn, dockPlayBtn]) {
         button.classList.toggle("buffering", buffering);
@@ -374,8 +510,19 @@ function updateAllPlayerUI() {
     if (centerPlayBtn) centerPlayBtn.innerHTML = iconHtml;
     if (dockPlayBtn) dockPlayBtn.innerHTML = iconHtml;
 
-    document.getElementById("center-title").textContent = currentTrack.title;
-    document.getElementById("center-artist").textContent = currentTrack.artist;
+    const title = document.getElementById("center-title");
+    title.textContent = currentTrack.title;
+    artistButton.textContent = currentTrack.artist;
+    if (displayedTrack !== currentTrack.video_id) {
+        displayedTrack = currentTrack.video_id;
+        if (!reducedMotion.matches) {
+            for (const element of [title, artistButton]) {
+                element.getAnimations().forEach(animation => animation.cancel());
+                element.animate([{ opacity: 0.35, transform: "translateY(4px)" }, { opacity: 1, transform: "none" }],
+                    { duration: 360, easing: "ease-out" });
+            }
+        }
+    }
 
     document.getElementById("dock-title").textContent = currentTrack.title;
     document.getElementById("dock-artist").textContent = currentTrack.artist;
@@ -420,13 +567,7 @@ function playAt(idx) {
         if (queue.length - idx <= 5) extendWave().catch(() => {});
     }
     updateWaveBasis();
-    if (seekBar) {
-        seekBar.value = 0;
-        seekBar.disabled = true;
-    }
-    document.getElementById("cur-time").textContent = "0:00";
-    document.getElementById("tot-time").textContent = currentTrack.duration || "0:00";
-    audio.volume = volumeLevel;
+    setSeekDisplay(0, "0:00", currentTrack.duration || "0:00", false);
     startAudio();
     updateAllPlayerUI();
     prefetchQueueWindow(idx);
@@ -512,7 +653,9 @@ on("dock-prev-btn", "click", prevTrack);
 function applyVolume(val) {
     volumeLevel = Math.max(0, Math.min(1, val));
     if (volumeLevel > 0) unmutedVolume = volumeLevel;
-    audio.volume = volumeLevel;
+    if (playbackGain) playbackGain.gain.value = volumeLevel;
+    else audio.volume = volumeLevel;
+    syncBeatLight(playbackWanted && !audio.paused && !audio.ended && !buffering);
     const vb = document.getElementById("volume-bar");
     if (vb) vb.value = Math.round(volumeLevel * 100);
     const mb = document.getElementById("mute-btn");
@@ -742,9 +885,9 @@ function openDrawer(title, { showPlChips = false, isArtistProfile = false } = {}
     document.getElementById("drawer-title").textContent = title;
     const request = ++viewRequestId;
     queueVisible = false;
-    document.getElementById("search-modes").classList.add("hidden");
     const panel = document.getElementById("drawer-panel");
     panel.classList.remove("hidden");
+    panel.classList.toggle("artist-page", isArtistProfile);
     document.querySelector(".center-stage").inert = true;
     panel.scrollTop = 0;
 
@@ -756,7 +899,6 @@ function openDrawer(title, { showPlChips = false, isArtistProfile = false } = {}
     document.getElementById("drawer-delete-pl-btn").classList.add("hidden");
     document.getElementById("artists-block").classList.add("hidden");
     document.getElementById("drawer-back-btn").classList.toggle("hidden", viewHistory.length === 0);
-    document.getElementById("top-back-player-btn").classList.remove("hidden");
     syncSearchExitButtons();
     return request;
 }
@@ -767,7 +909,6 @@ function minimizeDrawerToPlayer() {
     viewRequestId++;
     document.getElementById("drawer-panel").classList.add("hidden");
     document.querySelector(".center-stage").inert = false;
-    document.getElementById("top-back-player-btn").classList.add("hidden");
     syncSearchExitButtons();
 }
 
@@ -786,7 +927,6 @@ function exitSearchAndReturnToWave() {
 }
 
 on("close-drawer-btn", "click", minimizeDrawerToPlayer);
-on("top-back-player-btn", "click", minimizeDrawerToPlayer);
 on("exit-search-btn", "click", exitSearchAndReturnToWave);
 on("drawer-exit-search-btn", "click", exitSearchAndReturnToWave);
 
@@ -797,7 +937,6 @@ on("drawer-back-btn", "click", () => {
         return;
     }
     if (prev.type === "search") {
-        searchKind = prev.kind;
         executeSearch(prev.query, false);
     } else if (prev.type === "artist") {
         openArtistCard(prev.browseId, prev.name, false);
@@ -806,13 +945,16 @@ on("drawer-back-btn", "click", () => {
 
 function renderTrackRowsInto(container, tracks, isPlaylist = false, originTag = "search") {
     if (!tracks.length) {
-        container.innerHTML = "<p class='panel-message'>Ничего не найдено...</p>";
+        container.innerHTML = container.id === "ap-songs-list"
+            ? "<p class='panel-message'>В каталогах пока нет доступных треков этого артиста.</p>"
+            : "<p class='panel-message'>Ничего не найдено...</p>";
         return;
     }
 
     container.innerHTML = tracks.map((t, idx) => `
         <div class="track-item ${currentTrack?.video_id === t.video_id ? 'playing' : ''}" data-idx="${idx}" data-vid="${esc(t.video_id)}">
             <div class="track-item-left">
+                ${container.id === "ap-songs-list" ? `<span class="ap-track-index" aria-hidden="true">${idx + 1}</span>` : ""}
                 <img loading="lazy" decoding="async" src="${esc(t.thumbnail || placeholderCover)}" alt="">
                 <div class="track-item-meta">
                     <div class="track-item-title">${esc(t.title)}</div>
@@ -906,12 +1048,23 @@ function highlightActiveRow() {
     });
 }
 
+const artistExpandButtons = [...document.querySelectorAll("[data-expand]")];
+function setArtistSection(button, expandable, expanded = false) {
+    button.classList.toggle("hidden", !expandable);
+    button.setAttribute("aria-expanded", String(expanded));
+    button.textContent = expanded ? "Свернуть" : button.dataset.label;
+    document.getElementById(button.dataset.expand).classList.toggle("ap-preview", expandable && !expanded);
+}
+for (const button of artistExpandButtons) {
+    button.addEventListener("click", () => setArtistSection(button, true, button.getAttribute("aria-expanded") !== "true"));
+}
+
 async function openArtistCard(browseId, name, pushHistory = true) {
     if (!name && !browseId) return;
 
     if (pushHistory && !document.getElementById("drawer-panel").classList.contains("hidden")) {
         if (currentMode === "search" && lastSearchQuery) {
-            viewHistory.push({ type: "search", query: lastSearchQuery, kind: searchKind });
+            viewHistory.push({ type: "search", query: lastSearchQuery });
         } else if (currentMode === "artist" && window._currentArtistMeta) {
             viewHistory.push({ type: "artist", browseId: window._currentArtistMeta.browseId, name: window._currentArtistMeta.name });
         }
@@ -923,6 +1076,10 @@ async function openArtistCard(browseId, name, pushHistory = true) {
     cancelSearch();
     const view = openDrawer(name || "Исполнитель", { isArtistProfile: true });
     document.getElementById("ap-play-all-btn").disabled = true;
+    featuredArtist = null;
+    artistDeck.setPlaying(false);
+    artistDeck.setArtwork(placeholderCover);
+    for (const button of artistExpandButtons) setArtistSection(button, false);
 
     document.getElementById("ap-name").textContent = name || "Загрузка...";
     document.getElementById("ap-subs").textContent = "";
@@ -930,6 +1087,8 @@ async function openArtistCard(browseId, name, pushHistory = true) {
     document.getElementById("ap-songs-list").innerHTML = "<p class='panel-message'>Загружаем популярные песни, альбомы и похожих артистов...</p>";
     document.getElementById("ap-albums-grid").innerHTML = "";
     document.getElementById("ap-similar-row").innerHTML = "";
+    document.getElementById("ap-albums-section").classList.add("hidden");
+    document.getElementById("ap-similar-section").classList.add("hidden");
 
     try {
         const res = await fetch(`/api/artist?browse_id=${encodeURIComponent(browseId || "")}&name=${encodeURIComponent(name || "")}`);
@@ -946,7 +1105,17 @@ async function openArtistCard(browseId, name, pushHistory = true) {
         }
 
         const songs = prof.top_songs || [];
+        const albums = prof.albums || [];
+        featuredArtist = {
+            id: prof.browse_id || browseId,
+            name: (prof.name || name || "").trim().toLowerCase(),
+            artwork: songs.find(song => song.thumbnail)?.thumbnail ||
+                albums.find(album => album.thumbnail)?.thumbnail || placeholderCover
+        };
+        syncArtistDeck(playbackWanted && !audio.paused && !audio.ended && !buffering);
         renderTrackRowsInto(document.getElementById("ap-songs-list"), songs, false, "artist");
+        setArtistSection(artistExpandButtons[0], songs.length > 4);
+        setArtistSection(artistExpandButtons[1], albums.length > 3);
 
         document.getElementById("ap-play-all-btn").disabled = !songs.length;
         document.getElementById("ap-play-all-btn").onclick = () => {
@@ -958,17 +1127,16 @@ async function openArtistCard(browseId, name, pushHistory = true) {
             }
         };
 
-        const albums = prof.albums || [];
         const albumsSec = document.getElementById("ap-albums-section");
         const albumsGrid = document.getElementById("ap-albums-grid");
         if (albums.length > 0) {
             albumsSec.classList.remove("hidden");
             albumsGrid.innerHTML = albums.map(alb => `
-                <div class="album-card" data-aid="${esc(alb.browse_id)}" data-title="${esc(alb.title)}" data-artist="${esc(alb.artist || prof.name || name)}">
+                <button type="button" class="album-card" data-aid="${esc(alb.browse_id)}" data-title="${esc(alb.title)}" data-artist="${esc(alb.artist || prof.name || name)}">
                     <img loading="lazy" decoding="async" src="${esc(alb.thumbnail || placeholderCover)}" alt="">
-                    <div class="album-card-title" title="${esc(alb.title)}">${esc(alb.title)}</div>
-                    <div class="album-card-sub">${esc([alb.year, alb.type].filter(Boolean).join(" • "))}</div>
-                </div>
+                    <span class="album-card-title" title="${esc(alb.title)}">${esc(alb.title)}</span>
+                    <span class="album-card-sub">${esc([alb.type, alb.year].filter(Boolean).join(" • "))}</span>
+                </button>
             `).join("");
             albumsGrid.querySelectorAll(".album-card").forEach(card => {
                 card.onclick = () => openAlbumView(card.dataset.aid, card.dataset.title, card.dataset.artist);
@@ -1045,19 +1213,14 @@ async function executeSearch(q, resetHistory = true) {
     currentMode = "search";
     lastSearchQuery = q;
     setActiveNav(null);
-    const kind = searchKind;
     const view = openDrawer(`Поиск: «${q}»`, { isArtistProfile: false });
-    document.getElementById("search-modes").classList.remove("hidden");
-    for (const button of document.querySelectorAll("[data-search-kind]")) {
-        button.setAttribute("aria-pressed", String(button.dataset.searchKind === kind));
-    }
     syncSearchExitButtons();
 
     const container = document.getElementById("tracks-container");
     container.innerHTML = "<p class='panel-message'>Ищем...</p>";
 
     try {
-        const params = new URLSearchParams({ q, kind });
+        const params = new URLSearchParams({ q });
         const data = await requestJson(`/api/search?${params}`, {
             signal: searchAbortController.signal
         });
@@ -1068,10 +1231,10 @@ async function executeSearch(q, resetHistory = true) {
         if (data.artists && data.artists.length > 0) {
             artistsBlock.classList.remove("hidden");
             artistsRow.innerHTML = data.artists.map(a => `
-                <div class="artist-pill-card" data-bid="${esc(a.browse_id || '')}" data-name="${esc(a.name)}">
+                <button type="button" class="artist-pill-card" data-bid="${esc(a.browse_id || '')}" data-name="${esc(a.name)}">
                     <img loading="lazy" decoding="async" src="${esc(a.thumbnail || placeholderCover)}" alt="">
                     <span>${esc(a.name)}</span>
-                </div>
+                </button>
             `).join("");
             artistsRow.querySelectorAll(".artist-pill-card").forEach(card => {
                 card.onclick = () => openArtistCard(card.dataset.bid, card.dataset.name, true);
@@ -1080,9 +1243,7 @@ async function executeSearch(q, resetHistory = true) {
             artistsBlock.classList.add("hidden");
         }
 
-        if (kind === "artists") {
-            container.textContent = data.artists?.length ? "" : "Артисты не найдены";
-        } else if (data.tracks?.length) {
+        if (data.tracks?.length) {
             renderTrackRowsInto(container, data.tracks, false, "search");
         } else {
             container.textContent = "Песни не найдены";
@@ -1125,14 +1286,6 @@ on("search-btn-ico", "click", () => {
     else searchInput.focus();
 });
 
-on("search-modes", "click", event => {
-    const kind = event.target.closest("[data-search-kind]")?.dataset.searchKind;
-    const query = searchInput.value.trim() || lastSearchQuery;
-    if (kind && kind !== searchKind && query) {
-        searchKind = kind;
-        executeSearch(query, false);
-    }
-});
 
 on("clear-search-btn", "click", exitSearchAndReturnToWave);
 

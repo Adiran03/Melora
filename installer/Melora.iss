@@ -1,11 +1,12 @@
 #ifndef MeloraVersion
-  #define MeloraVersion "0.1.0"
+  #define MeloraVersion "0.1.2"
 #endif
 
 [Setup]
 AppId={{AB3C0BA3-6070-483F-A4B8-3C7567239FCB}
 AppName=Melora
 AppVersion={#MeloraVersion}
+VersionInfoVersion={#MeloraVersion}
 AppPublisher=Melora
 AppPublisherURL=https://github.com/Adiran03/Melora
 DefaultDirName={localappdata}\Programs\Melora

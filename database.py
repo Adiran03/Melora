@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import sys
@@ -44,6 +45,12 @@ def init_db():
                 thumbnail TEXT,
                 duration TEXT,
                 liked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS wave_neighbors (
+                video_id TEXT PRIMARY KEY REFERENCES likes(video_id) ON DELETE CASCADE,
+                suggestions TEXT NOT NULL,
+                saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
             CREATE TABLE IF NOT EXISTS dislikes (
@@ -192,9 +199,9 @@ def record_play(track: dict):
             (vid, track.get("title", ""), track.get("artist", ""), track.get("thumbnail", ""), track.get("duration", ""))
         )
 
-def get_taste_seeds(limit: int = 120) -> list[dict]:
+def get_taste_seeds() -> list[dict]:
     dis = get_dislike_filters()
-    likes = get_likes()[:limit]
+    likes = get_likes()
     with get_conn() as conn:
         history = [dict(row) for row in conn.execute(
             """SELECT video_id, title, artist, play_count FROM taste_history
@@ -209,6 +216,29 @@ def get_taste_seeds(limit: int = 120) -> list[dict]:
         seen.add(signature)
         seeds.append(track)
     return seeds
+
+
+def wave_neighbors():
+    with get_conn() as conn:
+        return {row["video_id"]: json.loads(row["suggestions"]) for row in conn.execute(
+            "SELECT video_id, suggestions FROM wave_neighbors WHERE saved_at >= datetime('now', '-7 days')"
+        )}
+
+
+def save_wave_neighbors(entries):
+    with get_conn() as conn:
+        conn.executemany(
+            """INSERT OR REPLACE INTO wave_neighbors(video_id, suggestions)
+               SELECT video_id, ? FROM likes WHERE video_id = ?""",
+            [(json.dumps(rows, ensure_ascii=False), vid) for vid, rows in entries.items() if rows],
+        )
+
+
+def recently_played_tracks():
+    with get_conn() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT artist, title FROM taste_history ORDER BY last_played DESC, rowid DESC LIMIT 200"
+        )]
 
 
 def toggle_like(track: dict) -> bool:
