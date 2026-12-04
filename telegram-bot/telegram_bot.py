@@ -1,6 +1,8 @@
 """Run one instance of this service for the Melora Telegram bot."""
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import asyncio
+import base64
 import logging
 import os
 import re
@@ -77,11 +79,28 @@ class LoginRequests:
             valid = (login and login.expires > time.monotonic() and not login.user
                      and chat and chat.type == ChatType.PRIVATE and chat.id == sender.id
                      and login.requested_by == sender.id and not sender.is_bot)
-            if valid:
-                login.user = {"id": sender.id, "first_name": sender.first_name,
-                              "last_name": sender.last_name, "username": sender.username}
-        await callback.answer("Вход подтверждён. Вернитесь в Melora." if valid
-                              else "Ссылка устарела. Начните вход в Melora.")
+        if not valid:
+            await callback.answer("Ссылка устарела. Начните вход в Melora.")
+            return
+        try:
+            await callback.answer("Вход подтверждён. Вернитесь в Melora.")
+        except TelegramError:
+            pass
+        profile = {"id": sender.id, "first_name": sender.first_name,
+                   "last_name": sender.last_name, "username": sender.username}
+        try:
+            async with asyncio.timeout(4):
+                photos = await context.bot.get_user_profile_photos(sender.id, limit=1)
+                if photos.photos:
+                    file = await photos.photos[0][0].get_file()
+                    picture = bytes(await file.download_as_bytearray())
+                    if 0 < len(picture) <= 65536 and picture.startswith(bytes.fromhex("ffd8ff")):
+                        profile["avatar"] = base64.b64encode(picture).decode("ascii")
+        except (TelegramError, TimeoutError):
+            pass
+        with self.lock:
+            if login.expires > time.monotonic():
+                login.user = profile
 
 
 async def report_telegram_error(update, context):
