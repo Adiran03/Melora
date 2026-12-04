@@ -89,18 +89,35 @@ class LoginRequests:
         profile = {"id": sender.id, "first_name": sender.first_name,
                    "last_name": sender.last_name, "username": sender.username}
         try:
-            async with asyncio.timeout(4):
-                photos = await context.bot.get_user_profile_photos(sender.id, limit=1)
-                if photos.photos:
-                    file = await photos.photos[0][0].get_file()
-                    picture = bytes(await file.download_as_bytearray())
-                    if 0 < len(picture) <= 65536 and picture.startswith(bytes.fromhex("ffd8ff")):
-                        profile["avatar"] = base64.b64encode(picture).decode("ascii")
+            async with asyncio.timeout(10):
+                photo = await self.profile_photo(context.bot, sender.id)
+                if photo:
+                    profile["avatar"] = photo
         except (TelegramError, TimeoutError):
             pass
         with self.lock:
             if login.expires > time.monotonic():
                 login.user = profile
+
+
+    @staticmethod
+    async def profile_photo(bot, user_id):
+        photos = await bot.get_user_profile_photos(user_id, limit=1)
+        if photos.photos:
+            thumbnail = min(photos.photos[0], key=lambda photo: photo.width * photo.height)
+            file_id = thumbnail.file_id
+        else:
+            chat = await bot.get_chat(user_id)
+            if not chat.photo:
+                return None
+            file_id = chat.photo.small_file_id
+        file = await bot.get_file(file_id)
+        if file.file_size and file.file_size > 131072:
+            return None
+        image = bytes(await file.download_as_bytearray())
+        if len(image) <= 131072 and image.startswith(bytes.fromhex("ffd8ff")):
+            return base64.b64encode(image).decode("ascii")
+        return None
 
 
 async def report_telegram_error(update, context):
