@@ -1,7 +1,7 @@
 param(
     [string]$Python = 'python',
     [string]$Iscc = 'ISCC.exe',
-    [string]$Version = '0.1.2',
+    [string]$Version = '0.1.3',
     [string]$BuildPath,
     [string]$OutputPath,
     [string]$WebViewSdk,
@@ -42,8 +42,8 @@ Copy-Item -LiteralPath "$native\launcher" -Destination "$payload\launcher" -Recu
 Remove-Item -LiteralPath "$payload\launcher\build.ps1", "$payload\launcher\MeloraLauncher.cs"
 
 $versionFiles = @(
-    "$project\main.py", "$project\desktop.py", "$project\database.py", "$project\music_engine.py",
-    "$project\static\index.html", "$project\static\app.js", "$project\static\style.css"
+    "$project\main.py", "$project\accounts.py", "$project\desktop.py", "$project\database.py", "$project\music_engine.py",
+    "$project\static\index.html", "$project\static\app.js", "$project\static\style.css", "$project\static\accounts.js"
 )
 $fingerprint = (($versionFiles | Get-FileHash -Algorithm SHA256).Hash -join '')
 $sha256 = [Security.Cryptography.SHA256]::Create()

@@ -1631,5 +1631,3 @@ if ("mediaSession" in navigator) {
     navigator.mediaSession.setActionHandler("nexttrack", () => handleGlobalMediaCommand("next"));
     navigator.mediaSession.setActionHandler("stop", () => handleGlobalMediaCommand("stop"));
 }
-
-loadWave(false);

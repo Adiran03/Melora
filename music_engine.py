@@ -1,5 +1,6 @@
 from collections import Counter, defaultdict
 import html
+from contextvars import copy_context
 from difflib import SequenceMatcher
 import http.cookiejar
 import json
@@ -53,8 +54,8 @@ _pending_prefetch: set[str] = set()
 
 _stream_candidates: dict[str, tuple[list[str], float]] = {}
 _search_cache: dict[tuple[str, ...], tuple[dict, float]] = {}
-_artist_cache: dict[str, tuple[dict, float]] = {}
-_album_cache: dict[str, tuple[dict, float]] = {}
+_artist_cache: dict[tuple, tuple[dict, float]] = {}
+_album_cache: dict[tuple, tuple[dict, float]] = {}
 _provider_rows_cache: dict[str, tuple[list[dict], float]] = {}
 
 _cache_lock = threading.Lock()
@@ -738,7 +739,7 @@ def search_catalog(query: str, liked_ids: set, kind: str = "all") -> dict:
     queries = _catalog_queries(query)
     if not queries:
         return {"tracks": [], "artists": []}
-    cache_key = (kind, *(variant.casefold() for variant in queries))
+    cache_key = (str(db.current_database()), kind, *(variant.casefold() for variant in queries))
     liked_sigs = db.get_liked_sigs()
     dis = db.get_dislike_filters()
     now = time.monotonic()
@@ -859,7 +860,7 @@ def search_catalog(query: str, liked_ids: set, kind: str = "all") -> dict:
 # --- ПРОФИЛЬ АРТИСТА ---
 def get_artist_profile(browse_id: str, name: str, liked_ids: set) -> dict:
     clean_name = name.strip() if browse_id and name.strip() else _resolve_alias(_extract_primary_artist(name))
-    cache_key = f"{browse_id}|{clean_name}".lower()
+    cache_key = (db.current_database(), f"{browse_id}|{clean_name}".lower())
     liked_sigs = db.get_liked_sigs()
     dis_filters = db.get_dislike_filters()
     now = time.time()
@@ -980,7 +981,7 @@ def get_artist_profile(browse_id: str, name: str, liked_ids: set) -> dict:
 
 # --- ТРЕКИ АЛЬБОМА ---
 def get_album_tracks(browse_id: str, liked_ids: set, fallback_title: str = "", fallback_artist: str = "") -> dict:
-    cache_key = f"{browse_id}|{fallback_artist}|{fallback_title}".lower()
+    cache_key = (db.current_database(), f"{browse_id}|{fallback_artist}|{fallback_title}".lower())
     liked_sigs = db.get_liked_sigs()
     now = time.time()
 
@@ -1437,7 +1438,7 @@ def prefetch_streams(video_ids: list[str]):
             if len(_pending_prefetch) >= 4:
                 break
             _pending_prefetch.add(video_id)
-            _stream_executor.submit(_safe_prefetch, video_id)
+            _stream_executor.submit(copy_context().run, _safe_prefetch, video_id)
 
 
 def _safe_prefetch(video_id: str):

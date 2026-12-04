@@ -1,5 +1,5 @@
 #ifndef MeloraVersion
-  #define MeloraVersion "0.1.2"
+  #define MeloraVersion "0.1.3"
 #endif
 
 [Setup]

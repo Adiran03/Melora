@@ -16,21 +16,25 @@ from pathlib import Path
 import anyio
 from starlette.background import BackgroundTask
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import accounts
 import database as db
 import music_engine as engine
 
 app = FastAPI(title="Melora")
+app.include_router(accounts.router)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 if getattr(sys, "frozen", False):
     app.state.revision = "installed-" + (STATIC_DIR.parent / "app_revision.txt").read_text(encoding="ascii").strip()
 else:
     app.state.revision = sha256(b"".join(
-        Path(module_file).read_bytes() for module_file in (__file__, db.__file__, engine.__file__)
+        Path(module_file).read_bytes() for module_file in (__file__, db.__file__, engine.__file__, accounts.__file__)
     )).hexdigest()[:12]
 
 _media_seq = 0
@@ -102,6 +106,23 @@ def _start_windows_media_hook():
 
 @app.middleware("http")
 async def no_cache_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/"):
+        origin = request.headers.get("origin")
+        expected = f"{request.url.scheme}://{request.url.netloc}"
+        if (origin and origin != expected) or request.headers.get("sec-fetch-site") == "cross-site":
+            return JSONResponse({"detail": "Недопустимый источник запроса."}, status_code=403)
+        if not (path == "/api/accounts" or path.startswith("/api/accounts/") or path == "/api/health"):
+            active = accounts.active_profile()
+            if not active:
+                return JSONResponse({"detail": "Войдите через Telegram."}, status_code=401)
+            if path == "/api/listening-time" and request.headers.get("x-melora-profile") != active:
+                return JSONResponse({"detail": "Активный профиль изменился."}, status_code=409)
+            scope = db.profile_database.set(accounts._profile_path(active))
+            try:
+                return await call_next(request)
+            finally:
+                db.profile_database.reset(scope)
     response = await call_next(request)
     if request.url.path.startswith("/static") or request.url.path == "/":
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -131,6 +152,7 @@ class PrefetchModel(BaseModel):
 @app.on_event("startup")
 def on_startup():
     db.init_db()
+    accounts.initialize()
     threading.Thread(target=_start_windows_media_hook, daemon=True).start()
 
 @app.get("/")
@@ -164,6 +186,16 @@ def api_wave_page(data: WaveRequest):
 def api_record_history(track: TrackModel):
     db.record_play(track.model_dump())
     return {"ok": True}
+
+class ListeningTime(BaseModel):
+    milliseconds: int = Field(ge=1, le=30000)
+
+
+@app.post("/api/listening-time")
+def api_listening_time(data: ListeningTime):
+    db.add_listening_time(data.milliseconds)
+    return {"ok": True}
+
 
 @app.post("/api/dislikes")
 def api_add_dislike(track: TrackModel):

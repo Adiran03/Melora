@@ -5,6 +5,7 @@ import sys
 import sqlite3
 from pathlib import Path
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 def user_data_directory():
     local = Path(os.environ.get("LOCALAPPDATA") or Path.home())
@@ -13,9 +14,16 @@ def user_data_directory():
 
 DB_PATH = (user_data_directory() if getattr(sys, "frozen", False) else Path(__file__).parent) / "music_data.db"
 
+profile_database = ContextVar("profile_database", default=None)
+
+
+def current_database():
+    return profile_database.get() or DB_PATH
+
+
 @contextmanager
-def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+def get_conn(path=None):
+    conn = sqlite3.connect(path if path is not None else current_database())
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
@@ -33,11 +41,17 @@ def normalize_sig(artist: str, title: str) -> str:
 def normalize_artist(artist: str) -> str:
     return re.sub(r"[^a-zа-яё0-9]+", "", (artist or "").split(",")[0].split("&")[0].lower())
 
-def init_db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with get_conn() as conn:
+def init_db(path=None):
+    path = path if path is not None else current_database()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with get_conn(path) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript("""
+            CREATE TABLE IF NOT EXISTS playback_total (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                milliseconds INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS likes (
                 video_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -98,6 +112,22 @@ def init_db():
             );
         """)
         conn.execute("DELETE FROM stream_map WHERE updated_at < datetime('now', '-2 hours')")
+
+def profile_stats(path):
+    with get_conn(path) as conn:
+        likes = conn.execute("SELECT COUNT(*) FROM likes").fetchone()[0]
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='playback_total'").fetchone():
+            return {"likes": likes, "seconds": 0}
+        total = conn.execute("SELECT milliseconds FROM playback_total WHERE id = 1").fetchone()
+        return {"likes": likes, "seconds": total[0] // 1000 if total else 0}
+
+
+def add_listening_time(milliseconds):
+    with get_conn() as conn:
+        conn.execute("""INSERT INTO playback_total(id, milliseconds) VALUES (1, ?)
+                        ON CONFLICT(id) DO UPDATE SET milliseconds = milliseconds + excluded.milliseconds""",
+                     (milliseconds,))
+
 
 def get_liked_ids() -> set:
     with get_conn() as conn:
