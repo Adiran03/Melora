@@ -32,6 +32,21 @@ def get_conn(path=None):
     finally:
         conn.close()
 
+def search_history(action="list", query=""):
+    query = " ".join(query.split())
+    with get_conn() as conn:
+        if action == "clear":
+            conn.execute("DELETE FROM search_history")
+        elif action == "remove":
+            conn.execute("DELETE FROM search_history WHERE normalized = ?", (query.casefold(),))
+        elif action == "save" and query:
+            conn.execute("INSERT OR REPLACE INTO search_history(normalized, query) VALUES (?, ?)",
+                         (query.casefold(), query))
+            conn.execute("DELETE FROM search_history WHERE id NOT IN "
+                         "(SELECT id FROM search_history ORDER BY id DESC LIMIT 50)")
+        return [row["query"] for row in conn.execute("SELECT query FROM search_history ORDER BY id DESC")]
+
+
 def normalize_sig(artist: str, title: str) -> str:
     a = re.sub(r"[^a-zа-яё0-9]+", "", (artist or "").split(",")[0].split("feat")[0].split("ft.")[0].lower())
     t = re.sub(r"[\(\[].*?[\)\]]", "", (title or "").lower())
@@ -47,6 +62,18 @@ def init_db(path=None):
     with get_conn(path) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript("""
+            CREATE TABLE IF NOT EXISTS appearance (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                theme TEXT NOT NULL,
+                color TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS search_history (
+                id INTEGER PRIMARY KEY,
+                normalized TEXT NOT NULL UNIQUE,
+                query TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS playback_total (
                 id INTEGER PRIMARY KEY CHECK(id = 1),
                 milliseconds INTEGER NOT NULL
@@ -67,6 +94,10 @@ def init_db(path=None):
                 saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
+            CREATE TABLE IF NOT EXISTS wave_seed_rotation (
+                video_id TEXT PRIMARY KEY REFERENCES likes(video_id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS dislikes (
                 video_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -84,6 +115,13 @@ def init_db(path=None):
                 duration TEXT,
                 play_count INTEGER DEFAULT 1,
                 last_played TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS wave_history (
+                video_id TEXT PRIMARY KEY,
+                artist TEXT NOT NULL,
+                title TEXT NOT NULL,
+                played_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
             CREATE TABLE IF NOT EXISTS stream_map (
@@ -112,6 +150,18 @@ def init_db(path=None):
             );
         """)
         conn.execute("DELETE FROM stream_map WHERE updated_at < datetime('now', '-2 hours')")
+
+def get_appearance(path):
+    with get_conn(path) as conn:
+        row = conn.execute("SELECT theme, color FROM appearance WHERE id = 1").fetchone()
+        return dict(row) if row else None
+
+
+def save_appearance(theme, color):
+    with get_conn() as conn:
+        conn.execute("INSERT OR REPLACE INTO appearance(id, theme, color) VALUES (1, ?, ?)",
+                     (theme, color))
+
 
 def profile_stats(path):
     with get_conn(path) as conn:
@@ -161,11 +211,11 @@ def lookup_track_query_by_id(vid: str) -> str:
 
 def get_dislike_filters() -> dict:
     with get_conn() as conn:
-        rows = conn.execute("SELECT video_id, sig, artist_norm FROM dislikes").fetchall()
+        rows = conn.execute("SELECT video_id, sig FROM dislikes").fetchall()
         return {
             "ids": {r["video_id"] for r in rows},
             "sigs": {r["sig"] for r in rows if r["sig"]},
-            "artists": {r["artist_norm"] for r in rows if r["artist_norm"]}
+            "artists": set()
         }
 
 def add_dislike(track: dict):
@@ -187,7 +237,7 @@ def add_dislike(track: dict):
             [(r["video_id"],) for r in liking_rows
              if r["video_id"] == vid or normalize_sig(r["artist"], r["title"]) == sig],
         )
-        conn.execute("DELETE FROM taste_history WHERE video_id = ? OR artist = ?", (vid, artist))
+        conn.execute("DELETE FROM taste_history WHERE video_id = ?", (vid,))
 
 def get_cached_stream_url(track_key: str) -> str:
     with get_conn() as conn:
@@ -235,7 +285,7 @@ def get_taste_seeds() -> list[dict]:
     with get_conn() as conn:
         history = [dict(row) for row in conn.execute(
             """SELECT video_id, title, artist, play_count FROM taste_history
-               ORDER BY last_played DESC LIMIT 24"""
+               ORDER BY last_played DESC, rowid DESC"""
         )]
     seeds = []
     seen = set()
@@ -246,6 +296,29 @@ def get_taste_seeds() -> list[dict]:
         seen.add(signature)
         seeds.append(track)
     return seeds
+
+
+def rotate_wave_seeds(favorites, batch_size):
+    # Reserve the next catalogue lookups atomically, including after a restart.
+    by_id = {track["video_id"]: (key, track) for key, tracks in favorites.items() for track in tracks}
+    if not by_id:
+        return []
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("""SELECT likes.video_id FROM likes
+            LEFT JOIN wave_seed_rotation AS rotation ON rotation.video_id = likes.video_id
+            ORDER BY rotation.rowid, random()""")
+        waiting = [by_id[row["video_id"]] for row in rows if row["video_id"] in by_id]
+        batch = []
+        artists = set()
+        while waiting and len(batch) < batch_size:
+            index = next((i for i, (key, _) in enumerate(waiting) if key not in artists), 0)
+            key, track = waiting.pop(index)
+            artists.add(key)
+            batch.append((key, track))
+        conn.executemany("INSERT OR REPLACE INTO wave_seed_rotation(video_id) VALUES (?)",
+                         [(track["video_id"],) for _, track in batch])
+    return batch
 
 
 def wave_neighbors():
@@ -264,10 +337,21 @@ def save_wave_neighbors(entries):
         )
 
 
+def record_wave_play(track):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO wave_history (video_id, artist, title) VALUES (?, ?, ?)",
+            (track["video_id"], track["artist"], track["title"]),
+        )
+
+
 def recently_played_tracks():
     with get_conn() as conn:
         return [dict(row) for row in conn.execute(
-            "SELECT artist, title FROM taste_history ORDER BY last_played DESC, rowid DESC LIMIT 200"
+            """SELECT artist, title FROM (
+                SELECT artist, title, last_played AS played, rowid AS seq FROM taste_history
+                UNION ALL SELECT artist, title, played_at, rowid FROM wave_history
+            ) ORDER BY played DESC, seq DESC"""
         )]
 
 
@@ -300,7 +384,7 @@ def get_playlists() -> list[dict]:
             FROM playlists p
             LEFT JOIN playlist_tracks pt ON p.id = pt.playlist_id
             GROUP BY p.id
-            ORDER BY p.created_at DESC
+            ORDER BY p.created_at DESC, p.id DESC
         """).fetchall()
         return [dict(r) for r in rows]
 
@@ -317,7 +401,7 @@ def delete_playlist(playlist_id: int):
 def get_playlist_tracks(playlist_id: int) -> list[dict]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM playlist_tracks WHERE playlist_id = ? ORDER BY added_at DESC",
+            "SELECT * FROM playlist_tracks WHERE playlist_id = ? ORDER BY added_at DESC, id DESC",
             (playlist_id,)
         ).fetchall()
         out = []

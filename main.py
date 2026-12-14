@@ -15,7 +15,7 @@ from pathlib import Path
 
 import anyio
 from starlette.background import BackgroundTask
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -24,9 +24,12 @@ from pydantic import BaseModel, Field
 import accounts
 import database as db
 import music_engine as engine
+import soundcloud_parser
+import soundcloud_hls
 
 app = FastAPI(title="Melora")
 app.include_router(accounts.router)
+app.include_router(soundcloud_hls.router)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
@@ -34,7 +37,7 @@ if getattr(sys, "frozen", False):
     app.state.revision = "installed-" + (STATIC_DIR.parent / "app_revision.txt").read_text(encoding="ascii").strip()
 else:
     app.state.revision = sha256(b"".join(
-        Path(module_file).read_bytes() for module_file in (__file__, db.__file__, engine.__file__, accounts.__file__)
+        Path(module_file).read_bytes() for module_file in (__file__, db.__file__, engine.__file__, accounts.__file__, soundcloud_parser.__file__, soundcloud_hls.__file__)
     )).hexdigest()[:12]
 
 _media_seq = 0
@@ -116,7 +119,7 @@ async def no_cache_middleware(request: Request, call_next):
             active = accounts.active_profile()
             if not active:
                 return JSONResponse({"detail": "Войдите через Telegram."}, status_code=401)
-            if path == "/api/listening-time" and request.headers.get("x-melora-profile") != active:
+            if path in ("/api/listening-time", "/api/search-history", "/api/appearance") and request.headers.get("x-melora-profile") != active:
                 return JSONResponse({"detail": "Активный профиль изменился."}, status_code=409)
             scope = db.profile_database.set(accounts._profile_path(active))
             try:
@@ -141,9 +144,10 @@ class PlaylistCreateModel(BaseModel):
     name: str
 
 class WaveRequest(BaseModel):
+    mode: Literal["all", "ru", "foreign", "discover"] = "all"
     page: int = Field(default=0, ge=0)
-    exclude: list[str] = Field(default_factory=list, max_length=20000)
-    recent_artists: list[str] = Field(default_factory=list, max_length=2)
+    exclude: list[str] = Field(default_factory=list)
+    recent_artists: list[str] = Field(default_factory=list)
 
 
 class PrefetchModel(BaseModel):
@@ -178,17 +182,31 @@ def api_recommendations():
 def api_wave_page(data: WaveRequest):
     return engine.get_personalized_recommendations(
         db.get_taste_seeds(), db.get_liked_ids(), page=data.page, exclude=set(data.exclude),
-        recent_artists=data.recent_artists,
+        recent_artists=data.recent_artists, mode=data.mode,
     )
 
 
 @app.post("/api/history")
-def api_record_history(track: TrackModel):
-    db.record_play(track.model_dump())
+def api_record_history(track: TrackModel, wave: bool = False):
+    if wave:
+        db.record_wave_play(track.model_dump())
+    else:
+        db.record_play(track.model_dump())
     return {"ok": True}
 
 class ListeningTime(BaseModel):
     milliseconds: int = Field(ge=1, le=30000)
+
+
+class Appearance(BaseModel):
+    theme: Literal["dark", "light"]
+    color: str = Field(pattern=r"^(sage|#[0-9a-fA-F]{6})$")
+
+
+@app.post("/api/appearance")
+def api_appearance(data: Appearance):
+    db.save_appearance(data.theme, data.color)
+    return {"ok": True}
 
 
 @app.post("/api/listening-time")
@@ -207,6 +225,16 @@ def api_prefetch(data: PrefetchModel):
     engine.prefetch_streams(data.video_ids)
     return {"ok": True}
 
+class SearchHistoryRequest(BaseModel):
+    action: Literal["list", "save", "remove", "clear"]
+    query: str = Field(default="", max_length=160)
+
+
+@app.post("/api/search-history")
+def api_search_history(change: SearchHistoryRequest):
+    return db.search_history(change.action, change.query)
+
+
 @app.get("/api/search")
 def api_search(q: str = "", kind: Literal["all", "tracks", "artists"] = "all"):
     if not q.strip():
@@ -219,6 +247,25 @@ def api_search(q: str = "", kind: Literal["all", "tracks", "artists"] = "all"):
     except Exception:
         logger.exception("Catalog search failed")
         raise HTTPException(status_code=502, detail="Поиск временно недоступен")
+
+@app.get("/api/soundcloud/search")
+def api_search_soundcloud(q: str = ""):
+    return engine.search_soundcloud(q.strip()[:400])
+
+
+@app.get("/api/soundcloud/match")
+def api_match_soundcloud(artist: str = "", title: str = "", duration: str = ""):
+    return {"id": engine.match_soundcloud_track(artist[:200], title[:250], duration[:15])}
+
+
+@app.get("/api/artist/discography")
+def api_discography(browse_id: str = "", name: str = "", offset: int = Query(0, ge=0),
+                    source: Literal["", "apple"] = ""):
+    try:
+        return engine.artist_discography(browse_id.strip(), name.strip(), offset, source)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise HTTPException(502, "Не удалось загрузить дискографию") from error
+
 
 @app.get("/api/artist")
 def api_artist_profile(browse_id: str = "", name: str = ""):
@@ -320,9 +367,17 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
                 content_type = _audio_content_type(response, response.geturl())
                 content_range = response.headers.get("Content-Range")
                 if status == 206:
-                    actual = re.fullmatch(r"bytes (\d+)-(\d+)/(?:\d+|\*)", content_range or "", re.ASCII)
-                    if not actual or (requested and requested[1] and int(actual[1]) != int(requested[1])):
+                    actual = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range or "", re.ASCII)
+                    if not actual:
                         continue
+                    first, last = map(int, actual.groups()[:2])
+                    total = int(actual[3]) if actual[3] != "*" else None
+                    if requested and requested[1] and first != int(requested[1]):
+                        continue
+                    if requested and requested[1] and requested[2]:
+                        end = int(requested[2])
+                        if last != (min(end, total - 1) if total else end):
+                            continue
                 elif status != 200 or (rng and rng != "bytes=0-"):
                     continue
                 if not content_type:

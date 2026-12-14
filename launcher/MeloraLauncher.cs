@@ -97,6 +97,86 @@ internal sealed class PlayerWindow : Form
     private readonly CancellationTokenSource closing = new CancellationTokenSource();
     private Process backend;
     private readonly Label status;
+    private Form mini;
+    private WebView2 miniView;
+    private Point? miniPosition;
+    private bool miniReady;
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
+
+    private async Task ToggleMini(WebView2 main, CoreWebView2Environment environment, Uri address)
+    {
+        if (mini != null) { mini.Close(); return; }
+        var window = new Form {
+            Text = "Melora — Мини-плеер", TopMost = true, ShowInTaskbar = false,
+            FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual,
+            BackColor = Color.FromArgb(14, 36, 33), Icon = Icon
+        };
+        var view = new WebView2 { Dock = DockStyle.Fill };
+        window.Controls.Add(view);
+        mini = window;
+        miniView = view;
+        var area = Screen.FromControl(this).WorkingArea;
+        using (var graphics = CreateGraphics())
+        {
+            float scale = graphics.DpiX / 96f;
+            window.ClientSize = new Size((int)(376 * scale), (int)(146 * scale));
+        }
+        var location = miniPosition ?? new Point(area.Right - window.Width - 20, area.Bottom - window.Height - 20);
+        if (!Screen.FromPoint(location).WorkingArea.Contains(new Rectangle(location,window.Size)))
+            location = new Point(area.Right - window.Width - 20, area.Bottom - window.Height - 20);
+        window.Location = location;
+        window.FormClosed += (s,e) => {
+            miniPosition = window.Location;
+            miniReady = false;
+            mini = null;
+            miniView = null;
+            if (!closing.IsCancellationRequested && !main.IsDisposed && main.CoreWebView2 != null)
+                main.CoreWebView2.PostWebMessageAsString("closed");
+        };
+        // An owned form would disappear when the main window is minimized.
+        window.Show();
+        try
+        {
+            await view.EnsureCoreWebView2Async(environment);
+            if (mini != window || closing.IsCancellationRequested) return;
+            var core = view.CoreWebView2;
+            core.Settings.IsZoomControlEnabled = false;
+            core.Settings.AreDefaultContextMenusEnabled = false;
+            Uri page = new Uri(address, "static/mini.html");
+            core.NavigationStarting += (s,e) => { e.Cancel = e.Uri != page.AbsoluteUri; };
+            core.NewWindowRequested += (s,e) => { e.Handled = true; };
+            core.NavigationCompleted += (s,e) => {
+                if (!e.IsSuccess && mini == window) window.Close();
+            };
+            core.WebMessageReceived += (s,e) => {
+                if (mini != window || e.Source != page.AbsoluteUri || closing.IsCancellationRequested) return;
+                string msg;
+                try { msg = e.TryGetWebMessageAsString(); } catch (ArgumentException) { return; }
+                if (msg == "close") window.Close();
+                else if (msg == "drag") {
+                    ReleaseCapture();
+                    SendMessage(window.Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
+                }
+                else if (msg == "restore") {
+                    if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                    Activate();
+                }
+                else if (msg == "ready" || msg == "next" || msg == "prev" || msg == "toggle" || msg.StartsWith("seek:") || msg.StartsWith("like:")) {
+                    if (msg == "ready") miniReady = true;
+                    main.CoreWebView2.PostWebMessageAsString(msg);
+                }
+            };
+            view.Source = page;
+        }
+        catch (Exception) {
+            if (mini == window) window.Close();
+            if (!closing.IsCancellationRequested) main.CoreWebView2.PostWebMessageAsString("mini-error");
+        }
+    }
 
     public PlayerWindow(string root)
     {
@@ -142,6 +222,17 @@ internal sealed class PlayerWindow : Form
                     || target.Scheme != address.Scheme || target.Host != address.Host || target.Port != address.Port;
             };
             browser.CoreWebView2.NewWindowRequested += (sender, args) => { args.Handled = true; };
+            browser.CoreWebView2.NavigationStarting += (s,e) => {
+                if (!e.Cancel && mini != null) mini.Close();
+            };
+            browser.CoreWebView2.WebMessageReceived += async (s,e) => {
+                if (closing.IsCancellationRequested || e.Source != address.AbsoluteUri) return;
+                string msg;
+                try { msg = e.TryGetWebMessageAsString(); } catch (ArgumentException) { return; }
+                if (msg == "mini") await ToggleMini(browser, environment, address);
+                else if (miniReady && miniView != null && msg.StartsWith("state:"))
+                    miniView.CoreWebView2.PostWebMessageAsString(msg.Substring(6));
+            };
             browser.BringToFront();
             browser.Source = address;
         }
@@ -220,6 +311,7 @@ internal sealed class PlayerWindow : Form
     protected override void OnFormClosed(FormClosedEventArgs args)
     {
         closing.Cancel();
+        if (mini != null) mini.Close();
         try
         {
             if (backend != null)

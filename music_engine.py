@@ -7,13 +7,13 @@ import json
 import re
 import ssl
 import time
-import random
 import threading
 import unicodedata
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 import database as db
+import soundcloud_parser as soundcloud
 
 _SSL_CTX = ssl.create_default_context()
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -321,7 +321,7 @@ def _extract_primary_artist(artist_str: str, title_str: str = "") -> str:
     a = html.unescape(artist_str or "").strip()
     if (not a or a == "Исполнитель") and " - " in (title_str or ""):
         a = title_str.split(" - ", 1)[0].strip()
-    a = re.split(r"[,&/]|feat\.?|ft\.?", a, flags=re.IGNORECASE)[0].strip()
+    a = re.split(r"[,]|\s+(?:&|/|feat\.?|ft\.?)\s+", a, flags=re.IGNORECASE)[0].strip()
     return a
 
 def _is_valid_full_track(title: str, artist: str, dur_sec: int, dis_filters: dict | None = None, strict_artist_ban: bool = False) -> bool:
@@ -357,7 +357,8 @@ def _add_candidate_url(vid_key: str, url: str):
             existing.append(url)
         if len(_stream_candidates) >= 2048 and vid_key not in _stream_candidates:
             _stream_candidates.pop(next(iter(_stream_candidates)))
-        _stream_candidates[vid_key] = (existing[:8], time.time() + 7200)
+        ttl = 240 if vid_key.startswith("sc_track_") else 7200
+        _stream_candidates[vid_key] = (existing[:8], time.time() + ttl)
 
 # --- ИСТОЧНИК 1: HITMOTOP ---
 HITMO_DOMAINS = ["https://rus.hitmotop.com", "https://hitmos.me", "https://eu.hitmotop.com"]
@@ -437,10 +438,12 @@ def _hitmotop_search(query: str, liked_sigs: set, dis_filters: dict | None = Non
     return tracks
 
 # --- ИСТОЧНИК 2: MUZOFOND ---
-MUZO_ITEM_RE = re.compile(
-    r'data-url=["\'](?P<url>https?://[^"\']+\.mp3)["\'][\s\S]{0,1400}?<span[^>]*class=["\']artist["\'][^>]*>(?P<artist>[\s\S]*?)</span>[\s\S]{0,400}?<span[^>]*class=["\']track["\'][^>]*>(?P<title>[\s\S]*?)</span>',
-    re.IGNORECASE
-)
+MUZO_ITEM_RE = re.compile(r'<li\s+class="item"(?=\s|>)', re.I)
+MUZO_URL_RE = re.compile(r'data-url="(https://[a-z0-9.-]+\.muzofond\.fm/[^"]+)"', re.I)
+MUZO_ARTIST_RE = re.compile(r'<span class="artist">(.*?)</span>', re.I | re.S)
+MUZO_TITLE_RE = re.compile(r'<span class="track">(.*?)</span>', re.I | re.S)
+MUZO_DURATION_RE = re.compile(r'data-duration="([0-9]{1,6})"')
+
 
 def _muzofond_search(query: str, liked_sigs: set, dis_filters: dict | None = None, strict_artist_ban: bool = False, limit: int = 20) -> list[dict]:
     tracks = []
@@ -448,49 +451,38 @@ def _muzofond_search(query: str, liked_sigs: set, dis_filters: dict | None = Non
     if not clean_q:
         return tracks
 
-    q_enc = urllib.parse.quote(clean_q)
-    raw_html = ""
-    for dom in ("https://muzofond.fm", "https://mufm.me"):
-        try:
-            raw_html = _http_get(f"{dom}/collections/songs/{q_enc}", timeout=4).decode("utf-8", errors="ignore")
-            if "data-url=" in raw_html:
-                break
-        except Exception:
-            continue
-
-    if not raw_html:
+    query_path = urllib.parse.quote(clean_q.casefold(), safe="")
+    try:
+        raw_html = _http_get(f"https://muzofond.fm/music/{query_path}", timeout=4).decode("utf-8", errors="replace")
+    except (OSError, ValueError):
         return tracks
 
-    seen_sigs = set()
-    for m in MUZO_ITEM_RE.finditer(raw_html):
-        if len(tracks) >= limit:
-            break
-        mp3_url = m.group("url").strip()
-        artist = _clean_title(re.sub(r"<[^>]+>", "", m.group("artist")))
-        title = _clean_title(re.sub(r"<[^>]+>", "", m.group("title")))
-
-        if not mp3_url or not _is_valid_full_track(title, artist, 180, dis_filters, strict_artist_ban):
+    seen = set()
+    for block in MUZO_ITEM_RE.split(raw_html)[1:]:
+        url = MUZO_URL_RE.search(block)
+        artist_match = MUZO_ARTIST_RE.search(block)
+        title_match = MUZO_TITLE_RE.search(block)
+        duration = MUZO_DURATION_RE.search(block)
+        if not (url and artist_match and title_match and duration):
             continue
-
-        sig = db.normalize_sig(artist, title)
-        if sig in seen_sigs:
+        artist = _clean_title(re.sub(r"<[^>]+>", "", artist_match[1]))
+        title = _clean_title(re.sub(r"<[^>]+>", "", title_match[1]))
+        seconds = int(duration[1])
+        if not _is_valid_full_track(title, artist, seconds, dis_filters, strict_artist_ban):
             continue
-        seen_sigs.add(sig)
-
         vid_key = f"q:{artist} - {title}"
         if dis_filters and vid_key in dis_filters["ids"]:
             continue
-
-        _add_candidate_url(vid_key, mp3_url)
-
+        if vid_key not in seen and len(tracks) >= limit:
+            continue
+        _add_candidate_url(vid_key, html.unescape(url[1]))
+        if vid_key in seen:
+            continue
+        seen.add(vid_key)
         tracks.append({
-            "video_id": vid_key,
-            "title": title,
-            "artist": artist,
-            "artist_id": "",
-            "thumbnail": "",
-            "duration": "",
-            "liked": sig in liked_sigs
+            "video_id": vid_key, "title": title, "artist": artist, "artist_id": "",
+            "thumbnail": "", "duration": _fmt_sec(seconds),
+            "liked": db.normalize_sig(artist, title) in liked_sigs,
         })
 
     return tracks
@@ -608,7 +600,7 @@ def _merge_and_deduplicate(track_lists: list[list[dict]], itunes_rows: list[dict
 
 _RECORDING_VERSIONS = {
     "live": {"live", "лайв", "концерт", "концертная", "концертный"},
-    "remix": {"remix", "remixes", "ремикс", "ремиксы", "mashup", "bootleg"},
+    "remix": {"remix", "remixes", "mix", "ремикс", "ремиксы", "mashup", "bootleg"},
     "acoustic": {"acoustic", "акустика", "акустическая", "unplugged"},
     "instrumental": {"instrumental", "инструментал", "минусовка"},
     "cover": {"cover", "кавер", "tribute", "трибьют"},
@@ -617,6 +609,7 @@ _RECORDING_VERSIONS = {
 
 
 def _search_key(text):
+    text = re.sub(r"(?<=\w)['’‘ʼ`´](?=\w)", "", text)
     text = "".join(char for char in unicodedata.normalize("NFD", text.casefold())
                    if not unicodedata.combining(char) or char == "\u0306")
     return _search_text(unicodedata.normalize("NFC", text))
@@ -757,6 +750,11 @@ def search_catalog(query: str, liked_ids: set, kind: str = "all") -> dict:
             }
 
     jobs = {}
+    if kind != "artists":
+        params = urllib.parse.urlencode({
+            "term": queries[0], "media": "music", "entity": "song", "country": "US", "limit": 50,
+        })
+        jobs[_api_executor.submit(_itunes_get, f"https://itunes.apple.com/search?{params}", 3)] = ("apple", "song")
     for variant in queries:
         entities = (["song"] if kind != "artists" else []) + (["musicArtist"] if kind != "tracks" else [])
         for entity in entities:
@@ -765,7 +763,8 @@ def search_catalog(query: str, liked_ids: set, kind: str = "all") -> dict:
             })
             jobs[_api_executor.submit(_itunes_get, f"https://itunes.apple.com/search?{params}", 3)] = ("apple", entity)
             endpoint = "search" if entity == "song" else "search/artist"
-            jobs[_api_executor.submit(_deezer_rows, endpoint, q=variant, limit=35)] = ("deezer", entity)
+            limit = 80 if entity == "song" else 35
+            jobs[_api_executor.submit(_deezer_rows, endpoint, q=variant, limit=limit)] = ("deezer", entity)
     alias = ARTIST_ALIASES.get(_search_text(query))
     if alias and kind != "artists":
         jobs[_api_executor.submit(_deezer_rows, "search", q=f'artist:"{alias}"', limit=25)] = ("deezer", "song")
@@ -839,15 +838,26 @@ def search_catalog(query: str, liked_ids: set, kind: str = "all") -> dict:
                 track.pop("catalog_version", None)
                 tracks.append(((relevance, len(versions & requested_versions), provider == "deezer", popularity), track))
 
-    tracks.sort(key=lambda item: item[0], reverse=True)
+    providers = defaultdict(set)
+    for score, track in tracks:
+        providers[db.normalize_sig(track["artist"], track["title"])].add(score[2])
+
+    def search_rank(item):
+        (relevance, version, deezer, popularity), track = item
+        signature = db.normalize_sig(track["artist"], track["title"])
+        confidence = popularity + 150000 * (len(providers[signature]) - 1)
+        return relevance, version, track["liked"], confidence, deezer
+
+    tracks.sort(key=search_rank, reverse=True)
     best = tracks[0][0][0] if tracks else 0
-    matching = [track for score, track in tracks if score[0] >= (best if best >= 4 else max(1, best - 1))]
+    threshold = best if best >= 4 else max(1, best - 1)
+    matching = [track for score, track in tracks if score[0] >= threshold]
     ranked_artists = sorted(artist_cards.values(), key=lambda item: item[0], reverse=True)
     if ranked_artists and ranked_artists[0][0][0]:
         ranked_artists = [item for item in ranked_artists if item[0][0]]
     result = {
-        "tracks": _merge_and_deduplicate([matching], limit=12 if best >= 4 else 20),
-        "artists": [card for _, card in ranked_artists[:8]],
+        "tracks": _merge_and_deduplicate([matching], limit=50 if best >= 4 else 24),
+        "artists": [card for _, card in ranked_artists[:2 if best == 4 else 8]],
     }
     if result["tracks"] or result["artists"]:
         with _cache_lock:
@@ -857,8 +867,205 @@ def search_catalog(query: str, liked_ids: set, kind: str = "all") -> dict:
     return result
 
 
+def _soundcloud_track(row, liked_sigs, dis, owner=""):
+    track_id = str(row.get("id") or "")
+    url = soundcloud.public_url(row.get("webpage_url") or row.get("url"))
+    if not soundcloud.TRACK_ID.fullmatch(track_id) or not url:
+        return None
+    segments = url.split("/")[3:]
+    if len(segments) != 2 or segments[1] in {"tracks", "sets", "likes", "albums", "reposts"}:
+        return None
+    slug = segments[0]
+    credits = row.get("artists")
+    artist = _clean_title(credits[0] if isinstance(credits, list) and credits and isinstance(credits[0], str)
+                          else row.get("uploader") or owner or slug)
+    title = _clean_title(row.get("title") or "")
+    prefix, separator, suffix = title.partition(" - ")
+    if separator and _artist_key(prefix) == _artist_key(artist):
+        title = suffix.strip()
+    duration = row.get("duration")
+    duration = duration if isinstance(duration, (int, float)) and 0 < duration < 86400 else 0
+    video_id = f"sc_track_{track_id}"
+    signature = db.normalize_sig(artist, title)
+    if not artist or not title or video_id in dis["ids"] or signature in dis["sigs"]:
+        return None
+    thumbnail = row.get("thumbnail")
+    if not thumbnail:
+        thumbnails = row.get("thumbnails") or []
+        thumbnail = next((entry.get("url") for entry in reversed(thumbnails)
+                          if isinstance(entry, dict) and entry.get("url")), "")
+    return {
+        "video_id": video_id, "artist_id": f"sc_art_{slug}", "artist": artist,
+        "title": title, "thumbnail": soundcloud.cdn_url(thumbnail),
+        "duration": _fmt_sec(duration) if duration else "", "liked": signature in liked_sigs,
+        "source": "SoundCloud",
+    }
+
+
+def search_soundcloud(query):
+    if not query.strip():
+        return {"tracks": [], "artists": []}
+    direct = soundcloud.public_url(query.strip())
+    queries = _catalog_queries(query)
+    liked_sigs, dis = db.get_liked_sigs(), db.get_dislike_filters()
+    words = [set(_search_key(term).split()) for term in dict.fromkeys((query, *queries))]
+    requested_versions = {
+        version for version, forms in _RECORDING_VERSIONS.items() if any(item & forms for item in words)
+    }
+    tracks, artists, seen = [], {}, set()
+    for row in soundcloud.search_tracks(direct or (queries[0] if queries else query)):
+        track = _soundcloud_track(row, liked_sigs, dis)
+        if not track or track["video_id"] in seen:
+            continue
+        taste = _artist_search_score(track["artist"], queries)
+        title = set(_search_key(track["title"]).split())
+        owner = set(_search_key(track["artist"]).split())
+        if not direct and _recording_versions(track["title"]) - requested_versions:
+            continue
+        if not direct and taste < 2.5 and not any(item and item <= (title | owner) for item in words):
+            continue
+        if taste >= 2.5 or (direct and direct.count("/") == 3):
+            artists.setdefault(track["artist_id"], {
+                "browse_id": track["artist_id"], "name": track["artist"],
+                "thumbnail": "", "source": "SoundCloud",
+            })
+        seen.add(track["video_id"])
+        tracks.append(track)
+    return {"tracks": tracks[:12], "artists": list(artists.values())[:6]}
+
+
+def _soundcloud_artist_profile(slug, name):
+    profile_name, rows = soundcloud.artist_tracks(slug)
+    liked_sigs, dis = db.get_liked_sigs(), db.get_dislike_filters()
+    tracks = []
+    for row in rows:
+        track = _soundcloud_track(row, liked_sigs, dis, profile_name or name or slug)
+        if track and track["artist_id"].casefold() == f"sc_art_{slug}".casefold():
+            tracks.append(track)
+    return {"browse_id": f"sc_art_{slug}", "name": profile_name or name or slug,
+            "photo": "", "subscribers": "SoundCloud", "top_songs": tracks,
+            "albums": [], "similar_artists": []}
+
+
+def _release_tracks(album):
+    songs = []
+    first_ids = set()
+    while True:
+        params = urllib.parse.urlencode({"index": len(songs), "limit": 100})
+        page = json.loads(_http_get(f"https://api.deezer.com/album/{album['id']}/tracks?{params}", timeout=5))
+        rows = page.get("data")
+        if not rows or rows[0]["id"] in first_ids:
+            raise ValueError("Incomplete album")
+        first_ids.add(rows[0]["id"])
+        songs.extend(rows)
+        if not page.get("next") or len(songs) >= page.get("total", len(songs) + 1):
+            return songs
+
+
+def _release_track(row, cover, liked):
+    artist = row.get("artist") or {}
+    name, title = artist.get("name"), row.get("title")
+    if not name or not title:
+        return None
+    return {
+        "video_id": f"q:{name} - {title}", "artist": name, "title": title,
+        "artist_id": f"dz_art_{artist['id']}" if artist.get("id") else "",
+        "duration": _fmt_sec(row.get("duration")), "thumbnail": cover,
+        "liked": db.normalize_sig(name, title) in liked,
+    }
+
+
+def _apple_discography(browse_id, name, offset, liked):
+    selected = re.fullmatch(r"it_art_([0-9]+)", browse_id)
+    params = {"entity": "album", "country": "RU", "limit": 200}
+    if selected:
+        params["id"] = selected[1]
+        method = "lookup"
+    else:
+        params["term"] = name
+        method = "search"
+    url = f"https://itunes.apple.com/{method}?" + urllib.parse.urlencode(params)
+    albums = [row for row in _provider_rows(url, "results")
+              if row.get("collectionId") and row.get("collectionName")
+              and (str(row.get("artistId")) == selected[1] if selected
+                   else _artist_key(row.get("artistName") or "") == _artist_key(name))]
+    if not albums:
+        raise ValueError("Artist not found")
+    batch = albums[offset:offset + 5]
+    ids = ",".join(str(album["collectionId"]) for album in batch)
+    rows = _provider_rows(f"https://itunes.apple.com/lookup?id={ids}&entity=song&country=RU&limit=200", "results")
+    releases = []
+    for album in batch:
+        tracks = []
+        for row in rows:
+            if row.get("collectionId") != album["collectionId"] or row.get("kind") != "song":
+                continue
+            artist = row.get("artistName") or name
+            title = row.get("trackName")
+            if title:
+                tracks.append({
+                    "video_id": f"q:{artist} - {title}", "artist": artist, "title": title,
+                    "artist_id": f"it_art_{row['artistId']}" if row.get("artistId") else "",
+                    "duration": _fmt_sec((row.get("trackTimeMillis") or 0) / 1000),
+                    "thumbnail": (row.get("artworkUrl100") or "").replace("100x100bb", "400x400bb"),
+                    "liked": db.normalize_sig(artist, title) in liked,
+                })
+        if not tracks:
+            raise ValueError("Missing Apple Music tracks")
+        releases.append({"title": album["collectionName"], "year": (album.get("releaseDate") or "")[:4],
+                         "tracks": tracks})
+    return {"releases": releases, "total": len(albums),
+            "next": offset + 5 if offset + 5 < len(albums) else None, "source": "apple"}
+
+
+def artist_discography(browse_id, name, offset, source=""):
+    liked = db.get_liked_sigs()
+    if browse_id.startswith("sc_art_"):
+        slug = browse_id.removeprefix("sc_art_")
+        owner, rows = soundcloud.artist_tracks(slug, limit=31, offset=offset)
+        if not rows:
+            raise ValueError("SoundCloud catalogue unavailable")
+        tracks = []
+        for row in rows[:30]:
+            track = _soundcloud_track(row, liked, {"ids": set(), "sigs": set()}, owner or name)
+            if track and track["artist_id"].casefold() == browse_id.casefold():
+                tracks.append(track)
+        return {"releases": [{"title": "Публикации SoundCloud", "tracks": tracks}],
+                "next": offset + 30 if len(rows) > 30 else None}
+
+    selected = re.fullmatch(r"dz_art_([0-9]+)", browse_id)
+    if source == "apple":
+        return _apple_discography(browse_id, name, offset, liked)
+    artist_id = int(selected[1]) if selected else _deezer_artist_id(name)
+    if not artist_id:
+        return _apple_discography(browse_id, name, offset, liked)
+    params = urllib.parse.urlencode({"index": offset, "limit": 5})
+    page = json.loads(_http_get(f"https://api.deezer.com/artist/{artist_id}/albums?{params}", timeout=5))
+    albums = page["data"]
+    if not albums and not offset:
+        return _apple_discography(browse_id, name, offset, liked)
+    jobs = {_api_executor.submit(_release_tracks, album): album["id"] for album in albums}
+    results = dict(_catalog_jobs(jobs, 12))
+    releases = []
+    for album in albums:
+        if album["id"] not in results:
+            raise ValueError("Incomplete catalogue page")
+        cover = album.get("cover_medium") or album.get("cover_big") or ""
+        tracks = [_release_track(row, cover, liked) for row in results[album["id"]]]
+        releases.append({
+            "title": album["title"], "year": (album.get("release_date") or "")[:4],
+            "type": {"single": "Сингл", "ep": "EP", "album": "Альбом",
+                     "compile": "Сборник"}.get(album.get("record_type"), "Релиз"),
+            "tracks": [track for track in tracks if track],
+        })
+    return {"releases": releases, "total": page.get("total"),
+            "next": offset + len(albums) if albums and page.get("next") else None}
+
+
 # --- ПРОФИЛЬ АРТИСТА ---
 def get_artist_profile(browse_id: str, name: str, liked_ids: set) -> dict:
+    if browse_id.startswith("sc_art_"):
+        return _soundcloud_artist_profile(browse_id.removeprefix("sc_art_"), name)
     clean_name = name.strip() if browse_id and name.strip() else _resolve_alias(_extract_primary_artist(name))
     cache_key = (db.current_database(), f"{browse_id}|{clean_name}".lower())
     liked_sigs = db.get_liked_sigs()
@@ -966,6 +1173,7 @@ def get_artist_profile(browse_id: str, name: str, liked_ids: set) -> dict:
 
     profile = {
         "browse_id": browse_id,
+        "discography_id": f"dz_art_{artist_id}" if artist_id else browse_id,
         "name": clean_name or "Исполнитель",
         "photo": photo,
         "subscribers": main_genre or "Официальный каталог",
@@ -1153,62 +1361,50 @@ def _title_script(title):
     return max(letters, key=letters.get) if letters else "other"
 
 
-def _wave_profile(favorites, cached):
-    groups = defaultdict(list)
-    for key, tracks in favorites.items():
-        for track in tracks:
-            groups[_title_script(track["title"])].append((key, track))
-    # Square-root weighting keeps a smaller part of a mixed library audible.
-    weights = {group: len(items) ** 0.5 for group, items in groups.items()}
-    for items in groups.values():
-        random.shuffle(items)
-    batch = []
-    used = Counter()
-    artists = set()
-    while groups and len(batch) < 6:
-        group = min(groups, key=lambda g: ((used[g] + 0.01) / weights[g], -weights[g], g))
-        items = groups[group]
-        index = min(range(len(items)), key=lambda i: (
-            items[i][0] in artists, items[i][1]["video_id"] in cached,
-        ))
-        key, track = items.pop(index)
-        batch.append((key, track))
-        used[group] += 1
-        artists.add(key)
-        if not items:
-            del groups[group]
-    return weights, batch
+def _wave_profile(favorites):
+    counts = Counter(_title_script(track["title"]) for tracks in favorites.values() for track in tracks)
+    # All likes contribute immediately. Rotate only the expensive network requests.
+    weights = {group: count ** 0.5 for group, count in counts.items()}
+    return weights, db.rotate_wave_seeds(favorites, batch_size=6)
 
 
 def _mix_wave_tracks(familiar, discovery, recent_artists, weights=None):
     weights = weights or {}
     exposure = Counter()
-    artist_plays = Counter()
     pools = {
         artist: (is_discovery, sorted(
             (rating, key, track) for key, (rating, track) in pool.items()
         )[-limit:])
-        for group, is_discovery, limit in ((familiar, False, 8), (discovery, True, 2))
+        for group, is_discovery, limit in ((familiar, False, 8), (discovery, True, 3))
         for artist, pool in group.items()
     }
-    recent = [_artist_key(name) for name in recent_artists[-2:]]
-    want_discovery = False
+    recent = [_artist_key(name) for name in recent_artists]
+    last_seen = {key: i - len(recent) for i, key in enumerate(recent)}
+    artist_plays = Counter(recent)
+    if not pools:
+        return []
+    artist_limit = max(2, (20 + len(pools) - 1) // len(pools))
+    page_plays = Counter()
+    discovery_count = 0
     tracks = []
     seen = set()
     while pools and len(tracks) < 20:
         # Keep the page boundary under the same spacing rules as the rest of the queue.
-        eligible = [artist for artist in pools if not recent or artist != recent[-1]]
+        eligible = [artist for artist in pools
+                    if page_plays[artist] < artist_limit and last_seen.get(artist) != len(tracks) - 1]
         if not eligible:
             break
         def balance(key):
             script = _title_script(pools[key][1][-1][2]["title"])
             return -(exposure[script] + 0.5) / weights[script] if script in weights else -100
 
+        want_discovery = discovery_count * 3 < (len(tracks) + 1) * 2
         artist = max(eligible, key=lambda key: (
-            key not in recent,
+            min(10, len(tracks) - last_seen.get(key, -100)),
+            -page_plays[key],
+            -artist_plays[key],
             pools[key][0] == want_discovery,
             balance(key),
-            -artist_plays[key],
             pools[key][1][-1][0],
             key,
         ))
@@ -1219,26 +1415,47 @@ def _mix_wave_tracks(familiar, discovery, recent_artists, weights=None):
         if track_key in seen:
             continue
         seen.add(track_key)
-        recent = [*recent[-1:], artist]
-        want_discovery = not is_discovery
+        last_seen[artist] = len(tracks)
+        page_plays[artist] += 1
+        discovery_count += int(is_discovery)
         tracks.append(track)
         exposure[_title_script(track["title"])] += 1
         artist_plays[artist] += 1
     return tracks
 
 
+def _wave_language(artist, title):
+    # Catalogue metadata has no reliable vocal language. Ignore guest credits.
+    title = _clean_title(title)
+    if re.search("[іїєґў]", title, re.I):
+        return "foreign"
+    if _title_script(title) == "cyrillic":
+        return "ru"
+    if _title_script(_primary_credit(artist)) == "cyrillic":
+        return "ru"
+    return "foreign"
+
+
 def get_personalized_recommendations(
     seed_tracks: list[dict], liked_ids: set, *, page: int = 0, exclude: set[str] | None = None,
-    recent_artists: list[str] | None = None,
+    recent_artists: list[str] | None = None, mode: str = "all",
 ) -> dict:
     liked_sigs = db.get_liked_sigs()
     dis = db.get_dislike_filters()
-    names, favorites, history = _wave_seeds(seed_tracks, liked_ids, dis["artists"])
+    seeds_for_mode = seed_tracks
+    if mode in ("ru", "foreign"):
+        seeds_for_mode = [t for t in seed_tracks if _wave_language(t["artist"], t["title"]) == mode]
+    names, favorites, history = _wave_seeds(seeds_for_mode, liked_ids, dis["artists"])
     taste = favorites or history
     recent = list(taste)
     basis = ", ".join(names[key] for key in recent[:3])
     if not recent:
-        for name in ("Земфира", "Баста", "Кино"):
+        defaults = ("Земфира", "Баста", "Кино")
+        if mode == "foreign":
+            defaults = ("The Weeknd", "Arctic Monkeys", "Kendrick Lamar")
+        elif mode == "discover":
+            defaults += ("The Weeknd", "Arctic Monkeys")
+        for name in defaults:
             if db.normalize_artist(name) not in dis["artists"]:
                 key = _artist_key(name)
                 names[key], taste[key] = name, []
@@ -1247,7 +1464,7 @@ def get_personalized_recommendations(
         return {"tracks": [], "basis": basis}
 
     cached = db.wave_neighbors() if favorites else {}
-    weights, batch = _wave_profile(favorites, cached)
+    weights, batch = _wave_profile(favorites)
     if batch:
         selected = list(dict.fromkeys(key for key, _ in batch))
     else:
@@ -1256,7 +1473,21 @@ def get_personalized_recommendations(
     basis = ", ".join(names[key] for key in selected)
     priority = {key: 30 + len(taste[key]) ** 0.5 for key in selected}
     excluded = set(exclude or ())
-    excluded.update(wave_track_key(track) for track in db.recently_played_tracks())
+    played = db.recently_played_tracks()
+    # The current queue also contains played songs. Count each recording only once.
+    played_artists = {}
+    for track in played:
+        key = wave_track_key(track)
+        if key not in excluded:
+            played_artists.setdefault(key, track["artist"])
+    recent_keys = set(played_artists)
+    known_artists = set()
+    if mode == "discover":
+        excluded.update(recent_keys)
+        excluded.update(wave_track_key(t) for t in seed_tracks)
+        known_artists = {_artist_key(t["artist"]) for t in (*played, *seed_tracks)}
+    recent_artists = [*reversed(played_artists.values()), *(recent_artists or [])]
+    recent_counts = Counter(_artist_key(name) for name in recent_artists)
     excluded_sigs = liked_sigs | dis["sigs"]
     excluded.update(wave_track_key(track) for tracks in favorites.values() for track in tracks)
     seeds = dict(batch) if batch else {key: taste[key][0] for key in selected if taste[key]}
@@ -1267,6 +1498,7 @@ def get_personalized_recommendations(
     discovery = {}
     familiar = {}
     relationships = {}
+    related_keys = {}
     related_names = set()
     artist_ids = {
         key: artist_id for key, artist_id in _catalog_jobs({
@@ -1279,6 +1511,8 @@ def get_personalized_recommendations(
         if not track or track.get("catalog_rank", 0) < rank_floor:
             return
         artist, title = track["artist"], track["title"]
+        if mode in ("ru", "foreign") and _wave_language(artist, title) != mode:
+            return
         artist_key = _artist_key(artist)
         key = wave_track_key(track)
         if (key in excluded or track["video_id"] in excluded
@@ -1308,7 +1542,7 @@ def get_personalized_recommendations(
             fresh[key] = list(_wave_suggestions(rows))
             continue
         if source == "related":
-            for position, row in enumerate(rows[:8]):
+            for position, row in enumerate(rows[:12]):
                 artist = row.get("name") or ""
                 artist_id, fans = row.get("id"), row.get("nb_fan")
                 artist_key = _artist_key(artist)
@@ -1316,6 +1550,7 @@ def get_personalized_recommendations(
                         or not isinstance(artist_id, int) or not isinstance(fans, int) or fans < 10000):
                     continue
                 related_names.add(artist_key)
+                related_keys[artist_id] = artist_key
                 score = 85 + priority[key] - position * 3
                 relationships[artist_id] = max(score, relationships.get(artist_id, 0))
             continue
@@ -1338,6 +1573,8 @@ def get_personalized_recommendations(
     for songs in favorites.values():
         for seed in songs:
             for artist, title, rank in cached.get(seed["video_id"], ()):
+                if mode in ("ru", "foreign") and _wave_language(artist, title) != mode:
+                    continue
                 signature = wave_track_key({"artist": artist, "title": title})
                 if signature in excluded or _artist_key(artist) in taste:
                     continue
@@ -1348,14 +1585,21 @@ def get_personalized_recommendations(
     candidates = [(160 + rank + 6 * votes[sig] ** 0.5, artist, title)
                   for sig, (rank, artist, title) in similar_tracks.items()]
     lookups = {}
-    for score, artist, title in sorted(candidates, reverse=True)[:8]:
+    chosen_artists = set()
+    for score, artist, title in sorted(candidates, reverse=True):
+        if _artist_key(artist) in chosen_artists:
+            continue
+        if len(chosen_artists) >= 8:
+            break
+        chosen_artists.add(_artist_key(artist))
         job = _wave_executor.submit(_catalog_recording, artist, title, liked_sigs, dis)
         rank_floor = 300000 if _artist_key(artist) in related_names else 500000
         lookups[job] = (score, rank_floor, "song")
     related_ids = sorted(relationships, key=relationships.get, reverse=True)
     if related_ids:
         offset = (page * 3) % len(related_ids)
-        choices = list(dict.fromkeys([related_ids[0], *related_ids[offset:], *related_ids[:offset]]))[:6]
+        rotated = related_ids[offset:] + related_ids[:offset]
+        choices = sorted(rotated, key=lambda identifier: recent_counts[related_keys[identifier]])[:12]
         for artist_id in choices:
             job = _wave_executor.submit(_deezer_rows, f"artist/{artist_id}/top", limit=26)
             lookups[job] = (relationships[artist_id], 300000, f"dz_art_{artist_id}")
@@ -1368,11 +1612,60 @@ def get_personalized_recommendations(
             if track and track["artist_id"] == artist_id:
                 collect(track, score, True, rank_floor)
 
-    tracks = _mix_wave_tracks(familiar, discovery, recent_artists or [], weights)
+    def fresh_pool(pool):
+        fresh = {}
+        for artist, songs in pool.items():
+            choices = {key: value for key, value in songs.items() if key not in recent_keys}
+            if choices:
+                fresh[artist] = choices
+        return fresh
+
+    if mode == "discover":
+        # Prioritize unheard artists, then fill short pages with unheard songs.
+        new_artists = {key: songs for key, songs in discovery.items() if key not in known_artists}
+        tracks = _mix_wave_tracks({}, new_artists, recent_artists, weights)
+        if len(tracks) < 20:
+            others = {key: songs for key, songs in discovery.items() if key in known_artists}
+            tail = _mix_wave_tracks(familiar, others, recent_artists + [t["artist"] for t in tracks], weights)
+            tracks.extend(tail[:20 - len(tracks)])
+    else:
+        tracks = _mix_wave_tracks(fresh_pool(familiar), fresh_pool(discovery), recent_artists, weights)
+    if not tracks and recent_keys and mode != "discover":
+        tracks = _mix_wave_tracks(familiar, discovery, recent_artists or [], weights)
     for track in tracks:
         track.pop("catalog_rank", None)
         track.pop("catalog_version", None)
     return {"tracks": tracks, "basis": basis}
+
+
+def match_soundcloud_track(artist: str, title: str, duration: str) -> str:
+    artist_name = _primary_credit(artist)
+    artist_key = _artist_key(artist_name)
+    title_key = _search_key(_clean_title(title))
+    seconds = _parse_duration_sec(duration)
+    if not artist_key or not title_key or not seconds:
+        return ""
+
+    matches = []
+    for row in soundcloud.search_tracks(f"{_search_key(artist_name)} {title_key}"):
+        track_id = str(row.get("id") or "")
+        track_title = row.get("title") or ""
+        length = row.get("duration")
+        if not soundcloud.TRACK_ID.fullmatch(track_id) or not isinstance(length, (int, float)):
+            continue
+        if not abs(length - seconds) <= max(6, seconds * 0.04):
+            continue
+        credited = artist_key in {_artist_key(name) for name in row.get("artists") or [] if isinstance(name, str)}
+        uploader = _artist_key(row.get("uploader") or "")
+        if not credited and uploader != artist_key:
+            continue
+        prefix, separator, suffix = track_title.partition(" - ")
+        if separator and _artist_key(prefix) == artist_key:
+            track_title = suffix
+        if _search_key(_clean_title(track_title)) == title_key:
+            matches.append((not credited, abs(length - seconds), track_id))
+
+    return f"sc_track_{min(matches)[2]}" if matches else ""
 
 
 def get_candidate_stream_urls(
@@ -1385,6 +1678,12 @@ def get_candidate_stream_urls(
         urls = [url for url in cached if url not in ignored] if expires > time.time() else []
     if urls:
         return urls
+    if video_id.startswith("sc_track_"):
+        urls = [url for url in soundcloud.stream_urls(video_id.removeprefix("sc_track_")) if url not in ignored]
+        for url in urls:
+            _add_candidate_url(video_id, url)
+        return urls
+
     saved = db.get_cached_stream_url(video_id)
     if saved and saved not in ignored:
         return [saved]
@@ -1394,7 +1693,7 @@ def get_candidate_stream_urls(
         return []
     artist, title = raw_query.split(" - ", 1)
     signature = db.normalize_sig(artist, title)
-    short_query = _clean_search_words(f"{_extract_primary_artist(artist)} {_clean_title(title)}")
+    short_query = _clean_search_words(f"{_primary_credit(artist)} {_clean_title(title)}".replace("+", " "))
     if not short_query or signature in {"::", f"{db.normalize_artist(artist)}::"}:
         return []
 
@@ -1403,8 +1702,13 @@ def get_candidate_stream_urls(
     futures = [executor.submit(provider, short_query, set(), None, False, 12) for provider in providers]
     try:
         for future in as_completed(futures, timeout=4.5):
-            for track in future.result():
-                if db.normalize_sig(track["artist"], track["title"]) != signature:
+            try:
+                rows = future.result()
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                continue
+            for track in rows:
+                if (db.normalize_sig(track["artist"], track["title"]) != signature
+                        or _recording_versions(track["title"]) != _recording_versions(title)):
                     continue
                 with _cache_lock:
                     matches, expires = _stream_candidates.get(track["video_id"], ([], 0))
@@ -1427,7 +1731,8 @@ def remember_stream(video_id: str, url: str):
         if video_id in _stream_candidates:
             candidates, expires = _stream_candidates[video_id]
             _stream_candidates[video_id] = ([url, *(candidate for candidate in candidates if candidate != url)], expires)
-    db.save_cached_stream_url(video_id, url)
+    if not video_id.startswith("sc_track_"):
+        db.save_cached_stream_url(video_id, url)
 
 
 def prefetch_streams(video_ids: list[str]):

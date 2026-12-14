@@ -13,7 +13,7 @@ destination = Path(sys.argv[1])
 destination.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", destination / "Python.txt")
 
-dependencies = ["fastapi", "uvicorn", "anyio", "pyinstaller"]
+dependencies = ["fastapi", "uvicorn", "anyio", "pyinstaller", "yt-dlp"]
 visited = set()
 while dependencies:
     name = canonicalize_name(dependencies.pop())

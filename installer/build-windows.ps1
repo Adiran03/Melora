@@ -1,7 +1,7 @@
 param(
     [string]$Python = 'python',
     [string]$Iscc = 'ISCC.exe',
-    [string]$Version = '0.1.3',
+    [string]$Version = '0.1.4',
     [string]$BuildPath,
     [string]$OutputPath,
     [string]$WebViewSdk,
@@ -42,8 +42,8 @@ Copy-Item -LiteralPath "$native\launcher" -Destination "$payload\launcher" -Recu
 Remove-Item -LiteralPath "$payload\launcher\build.ps1", "$payload\launcher\MeloraLauncher.cs"
 
 $versionFiles = @(
-    "$project\main.py", "$project\accounts.py", "$project\desktop.py", "$project\database.py", "$project\music_engine.py",
-    "$project\static\index.html", "$project\static\app.js", "$project\static\style.css", "$project\static\accounts.js"
+    "$project\main.py", "$project\accounts.py", "$project\soundcloud_parser.py", "$project\soundcloud_hls.py", "$project\desktop.py", "$project\database.py", "$project\music_engine.py",
+    "$project\static\index.html", "$project\static\app.js", "$project\static\style.css", "$project\static\accounts.js", "$project\static\mini.html"
 )
 $fingerprint = (($versionFiles | Get-FileHash -Algorithm SHA256).Hash -join '')
 $sha256 = [Security.Cryptography.SHA256]::Create()
@@ -57,6 +57,7 @@ $revisionPath = Join-Path $build 'app_revision.txt'
 $arguments = @('-m', 'PyInstaller', '--noconfirm', '--onedir', '--windowed', '--noupx',
     '--name', 'Melora.Server', '--distpath', "$build\frozen", '--workpath', "$build\python",
     '--specpath', $build, '--collect-submodules', 'uvicorn', '--collect-submodules', 'anyio', '--exclude-module', 'pytest',
+    '--hidden-import', 'yt_dlp.extractor.soundcloud', '--copy-metadata', 'yt-dlp',
     '--add-data', "${project}\static:static", '--add-data', "${revisionPath}:.", "$project\desktop.py")
 & $Python @arguments
 if ($LASTEXITCODE -ne 0) { throw "The Melora backend could not be packaged ($LASTEXITCODE)." }

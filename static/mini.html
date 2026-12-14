@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Melora — Мини-плеер</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;display:grid;grid-template-columns: min(27vw,72vh) minmax(0,1fr);gap:13px;align-items:center;padding:12px;height:100vh;background:linear-gradient(115deg,color-mix(in srgb,var(--accent,#bfdac3) 13%,transparent),transparent 80%),var(--surface,#0e2421);color:var(--text-main,#fff);font:14px "Segoe UI",sans-serif;user-select:none;overflow:hidden;border:1px solid var(--line)}
+img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:13px;box-shadow:0 6px 15px #0002;cursor:move}
+main{min-width:0;display:grid;grid-template-columns:minmax(0,1fr);gap:5px}
+header,footer,nav{min-width:0}
+header{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px}
+header button{width:28px;height:28px}
+#close{background:var(--line)}
+#close svg{width:18px;height:18px}
+footer span{flex:none;white-space:nowrap}
+footer,nav{display:flex;align-items:center;gap:4px}
+#meta{min-width:0;flex:1;cursor:move}
+strong,small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+strong{font-weight:650;font-size:15px}
+small{font-size:12px;color:var(--text-sub);margin-top:2px}
+button{border:none;background:none;display:grid;place-items:center;cursor:pointer;width:26px;height:26px;border-radius:50%;color:inherit;padding:0}
+button:hover{background:var(--line)}
+svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+nav{justify-content:center;gap:clamp(5px,3vw,15px)}
+#like svg{fill:none;stroke:currentColor;stroke-width:1.9}
+#like[aria-pressed=true]{color:var(--accent);background:var(--line)}
+#like[aria-pressed=true] svg{fill:currentColor}
+#like:disabled{opacity:.52;cursor:default}
+nav button{width:32px;height:32px}
+nav svg{fill:currentColor;stroke:none;width:19px;height:19px}
+#toggle{width:36px;height:36px;background:var(--accent);color:var(--on-accent)}
+#toggle:hover{filter:brightness(1.13)}
+footer{color:var(--text-sub);font-size:11px;font-variant-numeric:tabular-nums;gap:6px}
+input{min-width:0;width:0;flex:1 1 0;margin:0;cursor:pointer;appearance:none;background:linear-gradient(90deg,var(--accent) var(--pct,0%),var(--seek-track) var(--pct,0%));height:5px;border-radius:6px}
+input::-webkit-slider-thumb{appearance:none;width:12px;height:12px;border-radius:50%;background:var(--accent)}
+@media(max-height:125px){body{padding:7px}main{gap:1px}#toggle{width:30px;height:30px}}
+@media(max-width:325px){body{gap:8px;padding:7px}nav{gap:4px}header{gap:2px}}
+@media(max-width:260px){body{grid-template-columns:minmax(0,1fr)}#cover{display:none}}
+</style>
+<body>
+<img id="cover" src="cover-placeholder.svg" draggable="false" alt="Обложка" title="Перетащить окно">
+<main>
+<header>
+<div id="meta"><strong id="song">Melora</strong><small id="artist">Мини-плеер</small></div>
+<button id="restore" title="Открыть Melora"><svg viewBox="0 0 24 24"><path d="M5 10V5h5m4 0h5v5M5 14v5h5m4 0h5v-5"/></svg></button>
+<button id="close" title="Закрыть мини-плеер"><svg viewBox="0 0 24 24"><path d="M5 5l14 14m0-14L5 19"/></svg></button>
+</header>
+<nav>
+<button id="prev" title="Предыдущий трек"><svg viewBox="0 0 24 24"><path d="M4 5h3v14H4zm4 7 12-8v16z"/></svg></button>
+<button id="toggle" title="Воспроизвести"><svg viewBox="0 0 24 24"><path id="icon" d="M7 4v16l13-8z"/></svg></button>
+<button id="next" title="Следующий трек"><svg viewBox="0 0 24 24"><path d="M17 5h3v14h-3zM4 4l12 8-12 8z"/></svg></button>
+<button id="like" disabled aria-pressed="false" title="Добавить в Любимое"><svg viewBox="0 0 24 24"><path d="M12 20.5s-7-4.4-9-8.8C1.4 8.2 3.8 4.5 7.5 4.5c2 0 3.6 1 4.5 2.4.9-1.4 2.5-2.4 4.5-2.4 3.7 0 6.1 3.7 4.5 7.2-2 4.4-9 8.8-9 8.8Z"/></svg></button>
+</nav>
+<footer><span id="elapsed">0:00</span><input id="seek" type="range" min="0" max="100" step="0.1" value="0" disabled aria-label="Перемотка"><span id="total">0:00</span></footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const send=msg=>window.chrome.webview.postMessage(msg);
+for(const id of ["prev","toggle","next","restore","close"]) el(id).onclick=()=>send(id);
+for(const id of ["meta","cover"]) el(id).onmousedown=e=>{
+    if(e.button===0){e.preventDefault();send("drag");}
+};
+const like=el("like");
+like.onclick=()=>send("like:"+like.dataset.trackId);
+const seek=el("seek");
+let dragging=false;
+seek.oninput=()=>seek.style.setProperty("--pct",seek.value+"%");
+seek.onpointerdown=()=>dragging=true;
+seek.onpointerup=seek.onpointercancel=()=>dragging=false;
+seek.onchange=()=>send("seek:"+seek.value);
+el("cover").onerror=()=>{el("cover").src="cover-placeholder.svg"};
+window.chrome.webview.addEventListener("message",e=>{
+    const state=JSON.parse(e.data);
+    const root=document.documentElement;
+    root.style.colorScheme=state.theme;
+    ["surface","text-main","text-sub","accent","on-accent","line","seek-track"].forEach((key,i)=>root.style.setProperty("--"+key,state.colors[i]));
+    like.dataset.trackId=state.trackId;
+    like.disabled=!state.trackId || state.savingLike;
+    like.setAttribute("aria-pressed",String(state.liked));
+    like.title=state.liked?"Убрать из Любимого":"Добавить в Любимое";
+    like.setAttribute("aria-label",like.title);
+    el("song").textContent=state.title;
+    el("artist").textContent=state.artist;
+    el("meta").title=state.title+" · "+state.artist;
+    if(el("cover").dataset.url!==state.cover){
+        el("cover").dataset.url=state.cover;
+        el("cover").src=state.cover;
+    }
+    el("toggle").title=state.playing?"Пауза":"Воспроизвести";
+    el("icon").setAttribute("d",state.playing?"M6 4h4v16H6zm8 0h4v16h-4z":"M7 4v16l13-8z");
+    el("elapsed").textContent=state.elapsed;
+    el("total").textContent=state.total;
+    seek.disabled=!state.seekable;
+    if(!dragging){seek.value=state.percent;seek.oninput();}
+});
+send("ready");
+</script>
+</body></html>

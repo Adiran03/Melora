@@ -126,7 +126,9 @@ def accounts():
             return {"active": None, "profiles": []}
         profiles = [{"id": key, "name": value["name"], "username": value["username"],
                      "avatar": value.get("avatar", "")} for key, value in state["accounts"].items()]
-        return {"active": active, "profiles": profiles, **db.profile_stats(_profile_path(active))}
+        path = _profile_path(active)
+        return {"active": active, "profiles": profiles, "appearance": db.get_appearance(path),
+                **db.profile_stats(path)}
 
 
 def _open_telegram(url):

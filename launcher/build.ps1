@@ -1,4 +1,4 @@
-param([string]$Package, [ValidatePattern('^\d+\.\d+\.\d+$')][string]$AppVersion = '0.1.3')
+param([string]$Package, [ValidatePattern('^\d+\.\d+\.\d+$')][string]$AppVersion = '0.1.4')
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
