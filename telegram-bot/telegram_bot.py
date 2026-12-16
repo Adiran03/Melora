@@ -2,6 +2,7 @@
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import asyncio
+import community
 import base64
 import logging
 import os
@@ -51,7 +52,15 @@ class LoginRequests:
             login = self.pending.get(code)
             if not login or login.expires <= time.monotonic() or not secrets.compare_digest(login.claim, claim):
                 raise HTTPException(410, "Login expired")
-            return {"user": login.user}
+            if not login.user:
+                return {"user": None}
+            del self.pending[code]
+        try:
+            sessions = community.register(login.user)
+        except Exception as error:
+            log.warning("Community registration unavailable (%s)", type(error).__name__)
+            sessions = {}
+        return {"user": login.user, **sessions}
 
     async def offer(self, update, context):
         message, sender = update.effective_message, update.effective_user
@@ -68,7 +77,7 @@ class LoginRequests:
             await message.reply_text("Чтобы войти, откройте «Аккаунты» в Melora и нажмите «Добавить через Telegram».")
             return
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Подтвердить вход", callback_data=code)]])
-        await message.reply_text("Подтвердите вход, если только что начали его в Melora.", reply_markup=keyboard)
+        await message.reply_text("Подтвердите вход, если сами начали его в Melora. Сервис сохраняет Telegram ID, юзернейм и даты входа. Лайки и время прослушивания доступны администратору только с вашего согласия.", reply_markup=keyboard)
 
     async def confirm(self, update, context):
         callback = update.callback_query
@@ -129,6 +138,11 @@ async def lifespan(app):
     token = os.environ.get("MELORA_TELEGRAM_BOT_TOKEN", "").strip()
     if not re.fullmatch(r"[0-9]{5,}:[A-Za-z0-9_-]{20,}", token):
         raise RuntimeError("Укажите токен через MELORA_TELEGRAM_BOT_TOKEN.")
+    if community.DATABASE or community.LOCAL:
+        try:
+            await asyncio.to_thread(community.initialize)
+        except Exception as error:
+            log.warning("Community setup failed (%s)", type(error).__name__)
     telegram = Application.builder().token(token).build()
     # HTTPX request URLs contain the bot token.
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -158,6 +172,9 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Melora Telegram", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+app.include_router(community.router)
 
 
 class Claim(BaseModel):
