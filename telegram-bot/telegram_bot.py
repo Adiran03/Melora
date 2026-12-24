@@ -14,15 +14,23 @@ import time
 
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
-from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat,
+                      InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, Update)
 from telegram.constants import ChatType
 from telegram.error import InvalidToken, TelegramError
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 log = logging.getLogger(__name__)
 CODE = r"[A-Za-z0-9_-]{32}"
 LIFETIME = 180
 PANEL = BotCommand("melora_panel", "Проверить доступ к панели Melora")
+PUBLIC_MENU = (BotCommand("id", "Узнать свой Telegram ID"),
+               BotCommand("start", "Как войти в Melora"))
+PANEL_MENU = (PANEL, *PUBLIC_MENU)
+OWNER_MENU = (BotCommand("admin", "Выдать доступ к панели по нику или ID"),
+              BotCommand("unadmin", "Отозвать доступ к панели по нику или ID"),
+              *PANEL_MENU, BotCommand("cancel", "Отменить изменение прав"))
+MENU_NAMES = {c.command for c in OWNER_MENU}
 ROLE_ACTION = r"^role:(?:yes|no):[A-Za-z0-9_-]{24}$"
 
 
@@ -33,6 +41,41 @@ class PanelAccess:
         self.key = hmac.digest(token.encode(), b"melora/local-panel/v1", "sha256")
         self.handles = {}
         self.confirmations = {}
+        self.awaiting = None
+        self.owner_ready = False
+
+    async def install_menu(self, uid=None):
+        if uid is not None and (self.owner_ready or not community.owner(uid)):
+            return
+        scope = BotCommandScopeChat(uid) if uid else BotCommandScopeAllPrivateChats()
+        try:
+            previous = await self.bot.get_my_commands(scope=scope)
+            extra = tuple(c for c in previous if c.command not in MENU_NAMES)
+            commands = (OWNER_MENU if uid else PUBLIC_MENU) + extra
+            if tuple(previous) != commands:
+                await self.bot.set_my_commands(commands, scope=scope)
+            await self.bot.set_chat_menu_button(chat_id=uid, menu_button=MenuButtonCommands())
+            actual = await self.bot.get_my_commands(scope=scope)
+            button = await self.bot.get_chat_menu_button(chat_id=uid)
+            if tuple(actual) != commands or not isinstance(button, MenuButtonCommands):
+                log.warning("Melora command menu verification failed")
+                return
+            if uid:
+                self.owner_ready = True
+            print("Melora command menu verified", "owner" if uid else "private", flush=True)
+        except TelegramError as error:
+            log.warning("Melora command menu unavailable (%s)", type(error).__name__)
+
+    async def setup_menus(self):
+        uid = os.environ.get("MELORA_MENU_OWNER_ID", "").strip()
+        jobs = [self.install_menu()]
+        if re.fullmatch(r"[1-9][0-9]{0,15}", uid):
+            jobs.append(self.install_menu(int(uid)))
+        await asyncio.gather(*jobs)
+
+    def reset_action(self):
+        self.awaiting = None
+        self.confirmations.clear()
 
     def remember(self, user):
         if user.username:
@@ -77,10 +120,17 @@ class PanelAccess:
         self.remember(sender)
         text = f"Твой Telegram ID — {sender.id}"
         if community.owner(sender.id):
+            self.reset_action()
+            await self.install_menu(sender.id)
             text += "\nТы владелец Melora.\n/admin @ник или ID — выдать доступ\n/unadmin @ник или ID — отозвать"
         elif message.text.split("@")[0].split()[0] == "/melora_panel":
             try:
-                enabled = await self.granted(sender.id)
+                previous = await self.commands(sender.id)
+                enabled = PANEL in previous
+                if enabled and not all(cmd in previous for cmd in PANEL_MENU):
+                    # Older grants used a one-item private menu.
+                    extra = [c for c in previous if c.command not in MENU_NAMES]
+                    await self.bot.set_my_commands([*extra, *PANEL_MENU], scope=BotCommandScopeChat(sender.id))
             except TelegramError:
                 text += "\nНе удалось проверить доступ. Попробуй позже."
             else:
@@ -92,8 +142,32 @@ class PanelAccess:
         message, sender = update.effective_message, update.effective_user
         if not self.private(message, sender) or not community.owner(sender.id):
             return
-        grant = message.text.split()[0].split("@")[0].lower() == "/admin"
+        self.reset_action()
+        command = message.text.split()[0].split("@")[0].lower()
+        if command == "/cancel":
+            await message.reply_text("Отменено. Права не изменились.")
+            return
+        grant = command == "/admin"
+        if not context.args:
+            question = "Кому выдать доступ к панели?" if grant else "У кого отозвать доступ к панели?"
+            self.awaiting = (time.monotonic() + 120, grant)
+            await message.reply_text(question + "\nПришли @ник или числовой Telegram ID в течение двух минут.\nОтмена — /cancel")
+            return
         raw = context.args[0] if len(context.args) == 1 else ""
+        await self.prepare(message, grant, raw)
+
+    async def target(self, update, context):
+        message, sender = update.effective_message, update.effective_user
+        if not self.awaiting or not self.private(message, sender) or not community.owner(sender.id):
+            return
+        deadline, grant = self.awaiting
+        self.awaiting = None
+        if deadline <= time.monotonic():
+            await message.reply_text("Время ожидания истекло. Выбери команду в меню ещё раз.")
+            return
+        await self.prepare(message, grant, message.text.strip())
+
+    async def prepare(self, message, grant, raw):
         handle = None
         if re.fullmatch(r"[1-9][0-9]{0,15}", raw) and int(raw) < 2**52:
             uid = int(raw)
@@ -155,9 +229,11 @@ class PanelAccess:
                     return
             scope = BotCommandScopeChat(uid)
             previous = await self.commands(uid)
-            commands = [c for c in previous if c.command != PANEL.command]
+            commands = [c for c in previous if c.command not in MENU_NAMES]
             if grant:
-                commands.append(PANEL)
+                commands.extend(PANEL_MENU)
+            elif commands:
+                commands.extend(PUBLIC_MENU)
             if commands:
                 await self.bot.set_my_commands(commands, scope=scope)
             elif previous:
@@ -223,6 +299,9 @@ class LoginRequests:
             return
         if self.access:
             self.access.remember(sender)
+            if community.owner(sender.id):
+                self.access.reset_action()
+                await self.access.install_menu(sender.id)
         code = context.args[0] if len(context.args) == 1 else ""
         with self.lock:
             login = self.pending.get(code)
@@ -326,12 +405,15 @@ async def lifespan(app):
             app.state.bot = requests
             telegram.add_handler(CommandHandler("start", requests.offer, filters.ChatType.PRIVATE))
             telegram.add_handler(CommandHandler(["id", "melora_panel"], access.identity, filters.ChatType.PRIVATE))
-            telegram.add_handler(CommandHandler(["admin", "unadmin"], access.manage, filters.ChatType.PRIVATE))
+            telegram.add_handler(CommandHandler(["admin", "unadmin", "cancel"], access.manage, filters.ChatType.PRIVATE))
+            telegram.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND
+                                                & filters.UpdateType.MESSAGE, access.target))
             telegram.add_handler(CallbackQueryHandler(access.confirm, pattern=ROLE_ACTION))
             telegram.add_handler(CallbackQueryHandler(requests.confirm, pattern=f"^{CODE}$"))
             telegram.add_error_handler(report_telegram_error)
             await telegram.updater.start_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
             await telegram.start()
+            telegram.create_task(access.setup_menus())
         except InvalidToken:
             raise RuntimeError("Telegram отклонил токен бота.") from None
         except TelegramError as error:
