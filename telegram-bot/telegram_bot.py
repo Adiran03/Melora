@@ -15,7 +15,9 @@ import time
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 from telegram import (BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat,
-                      InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, Update)
+                      InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
+                      KeyboardButtonRequestUsers, MenuButtonCommands, ReplyKeyboardMarkup,
+                      ReplyKeyboardRemove, Update)
 from telegram.constants import ChatType
 from telegram.error import InvalidToken, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
@@ -32,6 +34,14 @@ OWNER_MENU = (BotCommand("admin", "Выдать доступ к панели п�
               *PANEL_MENU, BotCommand("cancel", "Отменить изменение прав"))
 MENU_NAMES = {c.command for c in OWNER_MENU}
 ROLE_ACTION = r"^role:(?:yes|no):[A-Za-z0-9_-]{24}$"
+
+
+@dataclass(frozen=True)
+class TargetRequest:
+    deadline: float
+    grant: bool
+    request_id: int
+    handle: str | None
 
 
 class PanelAccess:
@@ -136,7 +146,23 @@ class PanelAccess:
             else:
                 text += ("\nПанель доступна. Войди заново через Telegram в Melora 0.1.55 или новее."
                          if enabled else "\nДоступ к панели не выдан.")
-        await message.reply_text(text)
+        await message.reply_text(text, reply_markup=ReplyKeyboardRemove() if community.owner(sender.id) else None)
+
+    async def prompt(self, message, grant, handle=None, reason=""):
+        request_id = secrets.randbelow(2**31 - 1) + 1
+        self.awaiting = TargetRequest(time.monotonic() + 120, grant, request_id, handle)
+        picker = KeyboardButton("Выбрать пользователя", request_users=KeyboardButtonRequestUsers(
+            request_id=request_id, user_is_bot=False, max_quantity=1, request_username=True))
+        rows = [[picker]]
+        if handle:
+            rows.append([KeyboardButton(f"Проверить @{handle}")])
+            hint = (f"Выбери @{handle} через кнопку ниже или пришли его Telegram ID. "
+                    "Если человек ещё не запускал бота, попроси его отправить /start, затем нажми «Проверить».")
+        else:
+            hint = "Выбери человека в Telegram или пришли @ник либо числовой Telegram ID."
+        question = "Кому выдать доступ к панели?" if grant else "У кого отозвать доступ к панели?"
+        await message.reply_text((reason or question) + "\n" + hint + "\nНа выбор есть 2 минуты. Отмена — /cancel",
+                                 reply_markup=ReplyKeyboardMarkup(rows, resize_keyboard=True, one_time_keyboard=True))
 
     async def manage(self, update, context):
         message, sender = update.effective_message, update.effective_user
@@ -145,56 +171,73 @@ class PanelAccess:
         self.reset_action()
         command = message.text.split()[0].split("@")[0].lower()
         if command == "/cancel":
-            await message.reply_text("Отменено. Права не изменились.")
+            await message.reply_text("Отменено. Права не изменились.", reply_markup=ReplyKeyboardRemove())
             return
         grant = command == "/admin"
         if not context.args:
-            question = "Кому выдать доступ к панели?" if grant else "У кого отозвать доступ к панели?"
-            self.awaiting = (time.monotonic() + 120, grant)
-            await message.reply_text(question + "\nПришли @ник или числовой Telegram ID в течение двух минут.\nОтмена — /cancel")
+            await self.prompt(message, grant)
             return
         raw = context.args[0] if len(context.args) == 1 else ""
         await self.prepare(message, grant, raw)
 
     async def target(self, update, context):
         message, sender = update.effective_message, update.effective_user
-        if not self.awaiting or not self.private(message, sender) or not community.owner(sender.id):
+        if not self.private(message, sender) or not community.owner(sender.id):
             return
-        deadline, grant = self.awaiting
+        shared = getattr(message, "users_shared", None)
+        request = self.awaiting
+        if not request or request.deadline <= time.monotonic():
+            self.awaiting = None
+            if request or shared or (message.text or "").startswith("Проверить @"):
+                await message.reply_text("Запрос устарел. Выбери команду в меню ещё раз.", reply_markup=ReplyKeyboardRemove())
+            return
+        if shared:
+            if shared.request_id != request.request_id or len(shared.users) != 1:
+                await message.reply_text("Это другой запрос. Используй последнюю кнопку выбора.")
+                return
+            raw = str(shared.users[0].user_id)
+        else:
+            raw = message.text.strip()
+            if request.handle and raw == f"Проверить @{request.handle}":
+                raw = "@" + request.handle
         self.awaiting = None
-        if deadline <= time.monotonic():
-            await message.reply_text("Время ожидания истекло. Выбери команду в меню ещё раз.")
-            return
-        await self.prepare(message, grant, message.text.strip())
+        await self.prepare(message, request.grant, raw, request.handle, from_prompt=True)
 
-    async def prepare(self, message, grant, raw):
-        handle = None
+    async def prepare(self, message, grant, raw, handle=None, from_prompt=False):
         if re.fullmatch(r"[1-9][0-9]{0,15}", raw) and int(raw) < 2**52:
             uid = int(raw)
         elif re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{2,31}", raw):
+            if handle and handle != raw.lstrip("@").lower():
+                await self.prompt(message, grant, handle, "Ник отличается. Для другого человека начни новую команду.")
+                return
             handle = raw.lstrip("@").lower()
             uid = self.handles.get(handle)
             if not uid:
-                await message.reply_text("Пока не знаю этот ник. Попроси человека отправить мне /id и повтори команду с ником или ID.")
+                await self.prompt(message, grant, handle, f"Нужен Telegram ID для @{handle}.")
                 return
         else:
-            await message.reply_text("Выдать доступ — /admin @username или /admin 123456789\nОтозвать — /unadmin @username или /unadmin 123456789")
+            await self.prompt(message, grant, handle, "Не получилось распознать ник или ID.")
             return
         if community.owner(uid):
-            await message.reply_text("Права владельца изменить нельзя.")
+            await message.reply_text("Права владельца изменить нельзя.", reply_markup=ReplyKeyboardRemove())
             return
         label = f"Telegram ID {uid}"
         if grant or handle:
             try:
                 chat = await self.bot.get_chat(uid)
             except TelegramError:
-                await message.reply_text("Не удалось проверить пользователя. Пусть он отправит мне /id. Для отзыва можно указать числовой ID.")
+                await self.prompt(message, grant, handle, "Telegram не дал проверить аккаунт. Попроси человека открыть этот бот и нажать «Запустить».")
                 return
             if chat.type != ChatType.PRIVATE or chat.id != uid or (handle and (chat.username or "").lower() != handle):
-                await message.reply_text("Ник изменился или не совпадает. Проверь Telegram ID через /id.")
+                if handle and self.handles.get(handle) == uid:
+                    self.handles.pop(handle, None)
+                await self.prompt(message, grant, handle, "Аккаунт не совпадает с запросом. Права не изменились.")
                 return
             if chat.username:
+                self.remember(chat)
                 label += f" · @{chat.username}"
+        if from_prompt:
+            await message.reply_text("Проверь данные перед подтверждением.", reply_markup=ReplyKeyboardRemove())
         nonce = secrets.token_urlsafe(18)
         # One outstanding confirmation. A newer intent supersedes old buttons.
         self.confirmations = {nonce: (time.monotonic()+120, uid, handle, grant)}
@@ -406,7 +449,8 @@ async def lifespan(app):
             telegram.add_handler(CommandHandler("start", requests.offer, filters.ChatType.PRIVATE))
             telegram.add_handler(CommandHandler(["id", "melora_panel"], access.identity, filters.ChatType.PRIVATE))
             telegram.add_handler(CommandHandler(["admin", "unadmin", "cancel"], access.manage, filters.ChatType.PRIVATE))
-            telegram.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND
+            telegram.add_handler(MessageHandler(filters.ChatType.PRIVATE
+                                                & ((filters.TEXT & ~filters.COMMAND) | filters.StatusUpdate.USERS_SHARED)
                                                 & filters.UpdateType.MESSAGE, access.target))
             telegram.add_handler(CallbackQueryHandler(access.confirm, pattern=ROLE_ACTION))
             telegram.add_handler(CallbackQueryHandler(requests.confirm, pattern=f"^{CODE}$"))
