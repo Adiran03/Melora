@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import asyncio
 import community
 import base64
+import hmac
 import logging
 import os
 import re
@@ -13,7 +14,7 @@ import time
 
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType
 from telegram.error import InvalidToken, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, filters
@@ -21,6 +22,156 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, filt
 log = logging.getLogger(__name__)
 CODE = r"[A-Za-z0-9_-]{32}"
 LIFETIME = 180
+PANEL = BotCommand("melora_panel", "Проверить доступ к панели Melora")
+ROLE_ACTION = r"^role:(?:yes|no):[A-Za-z0-9_-]{24}$"
+
+
+class PanelAccess:
+    """Local diagnostics only. The owner and remote directory roles never change."""
+    def __init__(self, bot, token):
+        self.bot = bot
+        self.key = hmac.digest(token.encode(), b"melora/local-panel/v1", "sha256")
+        self.handles = {}
+        self.confirmations = {}
+
+    def remember(self, user):
+        if user.username:
+            handle = user.username.lower()
+            self.handles.pop(handle, None)
+            self.handles[handle] = user.id
+            if len(self.handles) > 4096:
+                self.handles.pop(next(iter(self.handles)))
+
+    async def commands(self, uid):
+        # Query the exact private chat scope from Telegram. Sending the command
+        # or setting a public command with the same name cannot confer access.
+        return await self.bot.get_my_commands(scope=BotCommandScopeChat(uid))
+
+    async def granted(self, uid):
+        return any(c.command == PANEL.command and c.description == PANEL.description
+                   for c in await self.commands(uid))
+
+    def ticket(self, uid):
+        # Proof of a confirmed Telegram login, never proof of a current grant.
+        value = f"{uid}.{int(time.time()) + 30*86400}"
+        return value + "." + hmac.digest(self.key, value.encode(), "sha256").hex()
+
+    def verify(self, ticket):
+        value, _, mac = ticket.rpartition(".")
+        if not secrets.compare_digest(mac, hmac.digest(self.key, value.encode(), "sha256").hex()):
+            raise HTTPException(403, "Invalid login")
+        uid, expires = map(int, value.split("."))
+        if expires <= time.time():
+            raise HTTPException(403, "Login expired")
+        return uid
+
+    @staticmethod
+    def private(message, sender):
+        return (message and sender and not sender.is_bot and message.chat.type == ChatType.PRIVATE
+                and message.chat.id == sender.id)
+
+    async def identity(self, update, context):
+        message, sender = update.effective_message, update.effective_user
+        if not self.private(message, sender):
+            return
+        self.remember(sender)
+        text = f"Твой Telegram ID — {sender.id}"
+        if community.owner(sender.id):
+            text += "\nТы владелец Melora.\n/admin @ник или ID — выдать доступ\n/unadmin @ник или ID — отозвать"
+        elif message.text.split("@")[0].split()[0] == "/melora_panel":
+            try:
+                enabled = await self.granted(sender.id)
+            except TelegramError:
+                text += "\nНе удалось проверить доступ. Попробуй позже."
+            else:
+                text += ("\nПанель доступна. Войди заново через Telegram в Melora 0.1.55 или новее."
+                         if enabled else "\nДоступ к панели не выдан.")
+        await message.reply_text(text)
+
+    async def manage(self, update, context):
+        message, sender = update.effective_message, update.effective_user
+        if not self.private(message, sender) or not community.owner(sender.id):
+            return
+        grant = message.text.split()[0].split("@")[0].lower() == "/admin"
+        raw = context.args[0] if len(context.args) == 1 else ""
+        handle = None
+        if re.fullmatch(r"[1-9][0-9]{0,15}", raw) and int(raw) < 2**52:
+            uid = int(raw)
+        elif re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{2,31}", raw):
+            handle = raw.lstrip("@").lower()
+            uid = self.handles.get(handle)
+            if not uid:
+                await message.reply_text("Пока не знаю этот ник. Попроси человека отправить мне /id и повтори команду с ником или ID.")
+                return
+        else:
+            await message.reply_text("Выдать доступ — /admin @username или /admin 123456789\nОтозвать — /unadmin @username или /unadmin 123456789")
+            return
+        if community.owner(uid):
+            await message.reply_text("Права владельца изменить нельзя.")
+            return
+        label = f"Telegram ID {uid}"
+        if grant or handle:
+            try:
+                chat = await self.bot.get_chat(uid)
+            except TelegramError:
+                await message.reply_text("Не удалось проверить пользователя. Пусть он отправит мне /id. Для отзыва можно указать числовой ID.")
+                return
+            if chat.type != ChatType.PRIVATE or chat.id != uid or (handle and (chat.username or "").lower() != handle):
+                await message.reply_text("Ник изменился или не совпадает. Проверь Telegram ID через /id.")
+                return
+            if chat.username:
+                label += f" · @{chat.username}"
+        nonce = secrets.token_urlsafe(18)
+        # One outstanding confirmation. A newer intent supersedes old buttons.
+        self.confirmations = {nonce: (time.monotonic()+120, uid, handle, grant)}
+        action = "Выдать" if grant else "Отозвать"
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton(action, callback_data="role:yes:"+nonce),
+            InlineKeyboardButton("Отмена", callback_data="role:no:"+nonce)]])
+        await message.reply_text(f"{action} доступ к панели Melora?\n{label}\nТолько диагностика и обучение своего профиля. Управлять правами можешь только ты.", reply_markup=markup)
+
+    async def confirm(self, update, context):
+        cb = update.callback_query
+        if not self.private(cb.message, cb.from_user) or not community.owner(cb.from_user.id):
+            await cb.answer("Нет доступа.")
+            return
+        _, choice, nonce = cb.data.split(":")
+        item = self.confirmations.pop(nonce, None)
+        if not item or item[0] <= time.monotonic():
+            await cb.answer("Подтверждение устарело. Повтори команду.", show_alert=True)
+            return
+        await cb.answer()
+        if choice != "yes":
+            await cb.edit_message_text("Отменено. Права не изменились.")
+            return
+        _, uid, handle, grant = item
+        if community.owner(uid):
+            return
+        try:
+            if handle:
+                chat = await self.bot.get_chat(uid)
+                if chat.id != uid or chat.type != ChatType.PRIVATE or (chat.username or "").lower() != handle:
+                    await cb.edit_message_text("Ник изменился. Права не изменились.")
+                    return
+            scope = BotCommandScopeChat(uid)
+            previous = await self.commands(uid)
+            commands = [c for c in previous if c.command != PANEL.command]
+            if grant:
+                commands.append(PANEL)
+            if commands:
+                await self.bot.set_my_commands(commands, scope=scope)
+            elif previous:
+                await self.bot.delete_my_commands(scope=scope)
+            verified = await self.granted(uid) == grant
+        except TelegramError:
+            verified = False
+        if not verified:
+            result = "Не удалось подтвердить изменение. Повтори команду по ID."
+        elif grant:
+            result = "Доступ выдан. Пользователю нужно заново войти через Telegram в Melora 0.1.55 или новее."
+        else:
+            result = "Доступ отозван. В открытом приложении права отключатся в течение 90 секунд."
+        await cb.edit_message_text(f"Telegram ID {uid}\n{result}")
 
 
 @dataclass
@@ -29,10 +180,12 @@ class Login:
     expires: float
     requested_by: int | None = None
     user: dict | None = None
+    panel_ticket: str | None = None
 
 
 class LoginRequests:
-    def __init__(self, username):
+    def __init__(self, username, access=None):
+        self.access = access
         self.username = username
         self.lock = threading.Lock()
         self.pending = {}
@@ -56,16 +209,20 @@ class LoginRequests:
                 return {"user": None}
             del self.pending[code]
         try:
-            sessions = community.register(login.user)
+            sessions = dict(community.register(login.user))
         except Exception as error:
             log.warning("Community registration unavailable (%s)", type(error).__name__)
             sessions = {}
+        if login.panel_ticket:
+            sessions["panel_ticket"] = login.panel_ticket
         return {"user": login.user, **sessions}
 
     async def offer(self, update, context):
         message, sender = update.effective_message, update.effective_user
         if not message or not sender or sender.is_bot or message.chat_id != sender.id:
             return
+        if self.access:
+            self.access.remember(sender)
         code = context.args[0] if len(context.args) == 1 else ""
         with self.lock:
             login = self.pending.get(code)
@@ -74,7 +231,10 @@ class LoginRequests:
             if valid:
                 login.requested_by = sender.id
         if not valid:
-            await message.reply_text("Чтобы войти, откройте «Аккаунты» в Melora и нажмите «Добавить через Telegram».")
+            text = "Чтобы войти, откройте «Аккаунты» в Melora и нажмите «Добавить через Telegram».\nУзнать свой Telegram ID — /id."
+            if community.owner(sender.id):
+                text += "\n\nУправление доступом\n/admin @ник или ID — выдать\n/unadmin @ник или ID — отозвать"
+            await message.reply_text(text)
             return
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Подтвердить вход", callback_data=code)]])
         await message.reply_text("Подтвердите вход, если сами начали его в Melora. Сервис сохраняет Telegram ID, юзернейм и даты входа. Лайки и время прослушивания доступны администратору только с вашего согласия.", reply_markup=keyboard)
@@ -104,8 +264,18 @@ class LoginRequests:
                     profile["avatar"] = photo
         except (TelegramError, TimeoutError):
             pass
+        ticket = None
+        if self.access and not community.owner(sender.id):
+            self.access.remember(sender)
+            try:
+                async with asyncio.timeout(5):
+                    if await self.access.granted(sender.id):
+                        ticket = self.access.ticket(sender.id)
+            except (TelegramError, TimeoutError):
+                pass  # A permission lookup must not block ordinary sign-in.
         with self.lock:
             if login.expires > time.monotonic():
+                login.panel_ticket = ticket
                 login.user = profile
 
 
@@ -151,9 +321,13 @@ async def lifespan(app):
             await telegram.initialize()
             if (await telegram.bot.get_webhook_info()).url:
                 raise RuntimeError("У бота уже настроен вебхук. Для этого сервиса нужен бот без вебхука.")
-            requests = LoginRequests(telegram.bot.username)
+            access = PanelAccess(telegram.bot, token)
+            requests = LoginRequests(telegram.bot.username, access)
             app.state.bot = requests
             telegram.add_handler(CommandHandler("start", requests.offer, filters.ChatType.PRIVATE))
+            telegram.add_handler(CommandHandler(["id", "melora_panel"], access.identity, filters.ChatType.PRIVATE))
+            telegram.add_handler(CommandHandler(["admin", "unadmin"], access.manage, filters.ChatType.PRIVATE))
+            telegram.add_handler(CallbackQueryHandler(access.confirm, pattern=ROLE_ACTION))
             telegram.add_handler(CallbackQueryHandler(requests.confirm, pattern=f"^{CODE}$"))
             telegram.add_error_handler(report_telegram_error)
             await telegram.updater.start_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
@@ -175,6 +349,23 @@ app = FastAPI(title="Melora Telegram", lifespan=lifespan, docs_url=None, redoc_u
 
 
 app.include_router(community.router)
+
+
+class PanelCheck(BaseModel):
+    ticket: str = Field(pattern=r"^[1-9][0-9]{0,15}\.[0-9]{10}\.[0-9a-f]{64}$")
+
+
+@app.post("/panel/status")
+async def panel_status(data: PanelCheck, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    access = app.state.bot.access
+    uid = access.verify(data.ticket)
+    try:
+        async with asyncio.timeout(6):
+            enabled = await access.granted(uid)
+    except (TimeoutError, TelegramError):
+        raise HTTPException(503, "Role check unavailable") from None
+    return {"uid": uid, "enabled": enabled}
 
 
 class Claim(BaseModel):
