@@ -12,7 +12,7 @@ import secrets
 import threading
 import time
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from telegram import (BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat,
                       InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
@@ -34,6 +34,9 @@ OWNER_MENU = (BotCommand("admin", "Выдать доступ к панели п�
               *PANEL_MENU, BotCommand("cancel", "Отменить изменение прав"))
 MENU_NAMES = {c.command for c in OWNER_MENU}
 ROLE_ACTION = r"^role:(?:yes|no):[A-Za-z0-9_-]{24}$"
+HOOK_PATH = "/telegram/updates"
+RENDER_ORIGIN = "https://melora-login.onrender.com"
+UPDATES = [Update.MESSAGE, Update.CALLBACK_QUERY]
 
 
 @dataclass(frozen=True)
@@ -257,7 +260,12 @@ class PanelAccess:
         if not item or item[0] <= time.monotonic():
             await cb.answer("Подтверждение устарело. Повтори команду.", show_alert=True)
             return
-        await cb.answer()
+        try:
+            await cb.answer()
+        except TelegramError:
+            # The callback spinner can expire while the free service wakes.
+            # The owner's private, single-use confirmation is checked above.
+            pass
         if choice != "yes":
             await cb.edit_message_text("Отменено. Права не изменились.")
             return
@@ -425,6 +433,31 @@ async def report_telegram_error(update, context):
     log.warning("Ошибка Telegram Bot API (%s)", type(context.error).__name__)
 
 
+async def start_delivery(app, telegram, token):
+    origin = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+    info = await telegram.bot.get_webhook_info()
+    app.state.hook_secret = None
+    if not origin:
+        if info.url:
+            raise RuntimeError("У бота уже настроен вебхук. Локальный опрос отключён.")
+        await telegram.updater.start_polling(allowed_updates=UPDATES)
+        return
+    # Never redirect a live bot to a preview service or a host from a request.
+    url = RENDER_ORIGIN + HOOK_PATH
+    if origin != RENDER_ORIGIN or (info.url and info.url != url):
+        raise RuntimeError("Проверь адрес сервиса и текущий вебхук Telegram.")
+    secret = hmac.digest(token.encode(), b"melora/telegram/webhook/v1", "sha256").hex()
+    await telegram.bot.set_webhook(url=url, secret_token=secret, max_connections=4,
+                                   allowed_updates=UPDATES, drop_pending_updates=False)
+    if (await telegram.bot.get_webhook_info()).url != url:
+        raise RuntimeError("Telegram не подтвердил адрес вебхука.")
+    app.state.telegram = telegram
+    app.state.recent_updates = {}
+    app.state.hook_secret = secret
+    # Keep the webhook registered on shutdown, including when Render idles.
+    print("Melora Telegram webhook verified", flush=True)
+
+
 @asynccontextmanager
 async def lifespan(app):
     token = os.environ.get("MELORA_TELEGRAM_BOT_TOKEN", "").strip()
@@ -441,8 +474,6 @@ async def lifespan(app):
     try:
         try:
             await telegram.initialize()
-            if (await telegram.bot.get_webhook_info()).url:
-                raise RuntimeError("У бота уже настроен вебхук. Для этого сервиса нужен бот без вебхука.")
             access = PanelAccess(telegram.bot, token)
             requests = LoginRequests(telegram.bot.username, access)
             app.state.bot = requests
@@ -455,7 +486,7 @@ async def lifespan(app):
             telegram.add_handler(CallbackQueryHandler(access.confirm, pattern=ROLE_ACTION))
             telegram.add_handler(CallbackQueryHandler(requests.confirm, pattern=f"^{CODE}$"))
             telegram.add_error_handler(report_telegram_error)
-            await telegram.updater.start_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
+            await start_delivery(app, telegram, token)
             await telegram.start()
             telegram.create_task(access.setup_menus())
         except InvalidToken:
@@ -475,6 +506,34 @@ app = FastAPI(title="Melora Telegram", lifespan=lifespan, docs_url=None, redoc_u
 
 
 app.include_router(community.router)
+
+
+@app.post(HOOK_PATH)
+async def telegram_update(request: Request):
+    state = request.app.state
+    secret = getattr(state, "hook_secret", None)
+    supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not secret or not secrets.compare_digest(supplied.encode(), secret.encode()):
+        raise HTTPException(403, "Forbidden")
+    try:
+        data = await request.json()
+        if not isinstance(data, dict) or type(data.get("update_id")) is not int:
+            raise ValueError
+        update = Update.de_json(data, state.telegram.bot)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(400, "Invalid update") from None
+    # Telegram may retry the same POST after a cold start. Queue only once,
+    # then let PTB serialize messages and callbacks as it does with polling.
+    recent = state.recent_updates
+    if update.update_id not in recent:
+        queue = state.telegram.update_queue
+        if queue.qsize() >= 512:
+            raise HTTPException(503, "Busy")
+        queue.put_nowait(update)
+        recent[update.update_id] = None
+        if len(recent) > 4096:
+            recent.pop(next(iter(recent)))
+    return Response(status_code=200)
 
 
 class PanelCheck(BaseModel):
