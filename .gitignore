@@ -11,3 +11,9 @@ music_data.db-*
 /launcher/runtime/
 /eligibility-antigravity-patcher/
 /dist/
+/build/
+melora-accounts.json
+telegram-gateway-url.txt
+*.db
+*.db-*
+*.sqlite*

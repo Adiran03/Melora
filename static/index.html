@@ -11,7 +11,7 @@
             if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
         } catch {}
     </script>
-    <link rel="stylesheet" href="/static/style.css?v=73">
+    <link rel="stylesheet" href="/static/style.css?v=84">
 </head>
 <body data-session="checking">
     <main id="welcome" class="welcome" aria-labelledby="welcome-title">
@@ -27,13 +27,13 @@
             <div id="welcome-status" class="account-message" role="status"></div>
         </div>
     </main>
-    <img id="ambient-art" alt=""><header class="top-nav">
+    <canvas id="ambient-art" width="112" height="112" aria-hidden="true"></canvas><header class="top-nav">
         <button type="button" class="brand" id="brand-wave-btn" title="К плееру">
             <img class="brand-mark" src="/static/melora-mark.png" alt="" width="27" height="27">
             Melora
         </button>
 
-<nav class="top-pills" aria-label="Разделы"><button class="pill-btn active" title="Моя волна" aria-label="Моя волна" id="nav-wave"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11v2m4-6v10m5-14v18m5-14v10m4-6v2"/></svg><span>Моя волна</span></button><button class="pill-btn " title="Поиск" aria-label="Поиск" id="nav-search"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6"/></svg><span>Поиск</span></button><button class="pill-btn " title="Плейлисты" aria-label="Плейлисты" id="nav-playlists"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h11M3 11h8m-8 6h5m9 0V4l4 2m-4 11a3 3 0 1 1-6 0 3 3 0 0 1 6 0"/></svg><span>Плейлисты</span></button><button class="pill-btn " title="Любимое" aria-label="Любимое" id="nav-likes"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21 3 12C-2 5 7 0 12 7c5-7 14-2 9 5Z"/></svg><span>Любимое</span></button><button class="pill-btn " title="Артисты" aria-label="Артисты" id="nav-artists"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/></svg><span>Артисты</span></button><button class="pill-btn " title="Очередь" aria-label="Очередь" id="nav-queue"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 11h16M4 17h7m5-3 5 3-5 3Z"/></svg><span>Очередь</span></button><button class="pill-btn " title="Вид плеера" aria-label="Вид плеера" id="nav-deck"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0m-8 0a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg><span>Вид плеера</span></button></nav>        <div class="dock-search-zone">
+<nav class="top-pills" aria-label="Разделы"><button class="pill-btn active" title="Моя волна" aria-label="Моя волна" id="nav-wave"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11v2m4-6v10m5-14v18m5-14v10m4-6v2"/></svg><span>Моя волна</span></button><button class="pill-btn" id="nav-mood" title="По настроению" aria-label="По настроению"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 16a9 9 0 1 1 18 0M3 20h18M6 16a6 6 0 0 1 12 0M9 16a3 3 0 0 1 6 0"/></svg><span>Настроение</span></button><button class="pill-btn " title="Поиск" aria-label="Поиск" id="nav-search"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6"/></svg><span>Поиск</span></button><button class="pill-btn " title="Плейлисты" aria-label="Плейлисты" id="nav-playlists"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h11M3 11h8m-8 6h5m9 0V4l4 2m-4 11a3 3 0 1 1-6 0 3 3 0 0 1 6 0"/></svg><span>Плейлисты</span></button><button class="pill-btn " title="Любимое" aria-label="Любимое" id="nav-likes"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21 3 12C-2 5 7 0 12 7c5-7 14-2 9 5Z"/></svg><span>Любимое</span></button><button class="pill-btn " title="Артисты" aria-label="Артисты" id="nav-artists"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/></svg><span>Артисты</span></button><button class="pill-btn " title="Очередь" aria-label="Очередь" id="nav-queue"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 11h16M4 17h7m5-3 5 3-5 3Z"/></svg><span>Очередь</span></button><button class="pill-btn " title="Вид плеера" aria-label="Вид плеера" id="nav-deck"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0m-8 0a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg><span>Вид плеера</span></button></nav>        <div class="dock-search-zone">
             <svg id="search-btn-ico" class="search-ico" style="cursor:pointer" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <section id="recent-searches" class="hidden" aria-label="История поиска">
                 <header><strong>История поиска</strong><button type="button" id="clear-recent">Очистить всё</button></header>
@@ -43,6 +43,10 @@
             <kbd>Ctrl K</kbd><button id="clear-search-btn" class="clear-search-btn hidden" title="Выйти из поиска">✕</button>
         </div>
         <div class="top-right-slot">
+            <button type="button" id="fade-toggle" aria-pressed="false" aria-label="Плавный переход между треками">
+                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 5c10 0 10 14 20 14M2 19c10 0 10-14 20-14"/></svg>
+                <span>Переход</span><i aria-hidden="true"></i>
+            </button>
             <button type="button" class="theme-btn hidden" id="mini-toggle" title="Мини-плеер поверх окон" aria-label="Мини-плеер поверх окон" aria-pressed="false">
                 <svg class="ico" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><rect x="11" y="11" width="8" height="6" rx="1" fill="currentColor"/></svg>
             </button>
@@ -87,13 +91,17 @@
                         <svg class="ico" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8m0-5v5h5M4 13a8 8 0 0 0 14.5 4.5L20 16m0 5v-5h-5"/></svg>
                         <span>Обновить волну</span>
                     </button>
-                    <button id="exit-search-btn" class="action-chip exit-search-chip hidden" title="Выйти из режима поиска и вернуться в Мою волну">
+                    <button id="exit-search-btn" class="action-chip exit-search-chip hidden" type="button" title="Очистить поиск и продолжить прослушивание">
                         <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
                         <span>Выйти из поиска</span>
                     </button>
                 </div>
                 <div id="visualizer" aria-hidden="true"></div>
-                <div class="console">                <div class="hero-circles">
+                <div class="console">
+                <div class="hero-circles">
+                    <button id="player-credit" type="button" class="circle-ctrl side-circle" hidden disabled title="Засчитать" aria-label="Засчитать песню для рекомендаций">
+                        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 10.5 11 6c.8-1 1-2.1 1.2-3.5 2.4 0 3.6 1.8 3.2 4.1L14.9 9h4.5a2 2 0 0 1 2 2.4l-1.6 7.2a3 3 0 0 1-3 2.4h-5.5c-1.5 0-2.5-.5-3.8-1.4M3 10h4.5v11H3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Z"/></svg>
+                    </button>
                     <button id="mix-tail" class="circle-ctrl side-circle" title="Перемешать следующие треки"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h3c6 0 6 12 12 12h3m-3-3 3 3-3 3M3 18h3q2 0 4-3m4-6q2-3 4-3h3m-3-3 3 3-3 3"/></svg></button><button id="prev-btn" class="circle-ctrl side-circle" title="Предыдущий (←)">
                         <svg class="ico ico-fill" viewBox="0 0 24 24"><path d="M5 5h2.5v14H5zM19 4.5v15L8.5 12z"/></svg>
                     </button>
@@ -105,7 +113,11 @@
                     <button id="next-btn" class="circle-ctrl side-circle" title="Следующий (→)">
                         <svg class="ico ico-fill" viewBox="0 0 24 24"><path d="M16.5 5H19v14h-2.5zM5 4.5 15.5 12 5 19.5z"/></svg>
                     </button>
-<button id="loop-one" class="circle-ctrl side-circle" aria-pressed="false" title="Повторять трек"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11V9a4 4 0 0 1 4-4h13m-3-3 3 3-3 3m4 5v2a4 4 0 0 1-4 4H4m3-3-3 3 3 3M11 11l1-1v4"/></svg></button></div>
+<button id="loop-one" class="circle-ctrl side-circle" aria-pressed="false" title="Повторять трек"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11V9a4 4 0 0 1 4-4h13m-3-3 3 3-3 3m4 5v2a4 4 0 0 1-4 4H4m3-3-3 3 3 3M11 11l1-1v4"/></svg></button>
+                    <button id="track-wave" type="button" class="circle-ctrl side-circle" title="Волна по музыке" aria-label="Волна по музыке" aria-pressed="false" disabled>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 0C13.35 7.45 16.55 10.65 24 12C16.55 13.35 13.35 16.55 12 24C10.65 16.55 7.45 13.35 0 12C7.45 10.65 10.65 7.45 12 0Z"/></svg>
+                    </button>
+                </div>
 
                 <div class="seek-row hero-seek">
                     <span id="hero-cur-time" class="time-num">0:00</span>
@@ -156,6 +168,18 @@
         </div>
 
         <div id="standard-view">
+            <section id="mood" hidden>
+                <form id="mood-form">
+                    <svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 16a9 9 0 1 1 18 0M3 20h18M6 16a6 6 0 0 1 12 0M9 16a3 3 0 0 1 6 0"/></svg>
+                    <input type="text" required maxlength="200" id="mood-text" autocomplete="off" aria-label="Настроение или жанр" placeholder="Например, спокойный инди для ночной поездки">
+                    <button class="ap-play-btn" id="mood-submit">Запустить волну</button>
+                </form>
+                <div id="mood-ideas" aria-label="Идеи для подборки">
+                    <button>Грустный инди</button><button>Русский рэп для зала</button><button>Джаз для вечера</button>
+                    <button>Для работы без слов</button><button>Рок 90-х</button><button>Ночной фонк</button>
+                </div>
+                <p id="mood-status" role="status">Опиши настроение или выбери пример. Включим музыку под твой вкус и будем добавлять треки по ходу прослушивания.</p>
+            </section>
             <div id="playlists-chips" class="playlists-chips hidden"></div>
 
             <div id="artists-block" class="artists-block hidden">
@@ -186,6 +210,7 @@
             <section id="ap-all-panel" class="hidden">
                 <div id="ap-discography"></div>
                 <p id="ap-load-status" class="panel-message" role="status"></p>
+                <button id="ap-retry-page" type="button" class="mini-icy-btn hidden">Догрузить пропущенные релизы</button>
                 <button id="ap-load-more" type="button" class="mini-icy-btn hidden">Показать ещё</button>
             </section>
             <div class="ap-catalog" id="ap-popular-panel">
@@ -300,6 +325,14 @@
         </header>
         <div id="account-summary" class="profile-identity"></div>
         <div id="account-stats" class="profile-stats"></div>
+        <button id="directory" type="button" class="profile-action" hidden>Панель администратора</button>
+        <details class="profile-management"><summary>Воспроизведение</summary><div class="smart-transitions-content">
+<label><input type="checkbox" id="smart-fade-enabled"> Плавный переход между треками</label>
+<label for="smart-fade-seconds">Длительность <span id="smart-fade-value">5 с</span></label>
+<input type="range" id="smart-fade-seconds" min="2" max="10" value="5" step="1" disabled>
+<label><input type="checkbox" id="smart-level-enabled"> Выравнивание громкости</label>
+<p id="smart-fade-status" role="status">Работает только для готовых совместимых потоков.</p>
+</div></details>
         <section class="appearance" aria-labelledby="color-heading">
             <div class="color-head">
                 <h3 id="color-heading">Оформление</h3>
@@ -315,17 +348,61 @@
                 <button id="reset-color" type="button">Сбросить</button>
             </div>
         </section>
-        <details id="account-management" class="profile-management">
-            <summary>Управление аккаунтами</summary>
-            <ul id="account-list"></ul>
-            <button id="account-add" class="profile-action" type="button">Добавить аккаунт Telegram</button>
-            <button id="account-signout" class="profile-action" type="button">Выйти из аккаунта</button>
+        <details class="profile-management">
+            <summary>Конфиденциальность</summary>
+            <p class="share-info">При входе сервис сохраняет Telegram ID, юзернейм и даты входа. По желанию можно показать администратору время прослушивания и весь список лайков с этого устройства. Копия обновляется, пока открыт профиль.</p>
+            <button type="button" class="profile-action" id="share"></button>
+            <small id="share-status" role="status"></small>
         </details>
+        <details id="account-management" class="profile-management">
+            <summary><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0M17 3.4a4 4 0 0 1 0 7.2M22 21v-2a4 4 0 0 0-3-3.87"/></svg>Аккаунты на этом компьютере <span id="account-count"></span></summary>
+            <ul id="account-list"></ul>
+            <div class="account-actions">
+                <button id="account-add" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11 21 3l-4 18-7-6-4 2-1-5-2-1Zm3 1 10-5-6 8"/></svg>Добавить через Telegram</button>
+                <button id="account-signout" type="button" title="Выйти из аккаунта на этом компьютере"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H4v16h6M10 12h11m-5-5 5 5-5 5"/></svg>Выйти</button>
+            </div>
+        </details>
+        <div class="version-row">
+            <div><strong id="version-name">Melora</strong><span id="version-status" role="status">Обновления приложения</span></div>
+            <button type="button" class="profile-action" id="check-version"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 5v6h-6M3 19v-6h6M20 10a8.4 8.4 0 0 0-15-3m-1 7a8.4 8.4 0 0 0 15 3"/></svg><span>Проверить</span></button>
+        </div>
         <div id="account-status" class="account-message" role="status"></div>
     </dialog>
+    <dialog id="people" class="profile-dialog" aria-labelledby="people-title">
+        <header class="profile-heading">
+            <button class="profile-action" id="people-back" hidden>← Назад</button>
+            <h2 id="people-title">Слушатели</h2>
+            <form method="dialog"><button class="profile-icon" aria-label="Закрыть">×</button></form>
+        </header>
+        <nav class="monitor-tabs" aria-label="Панель администратора">
+            <button type="button" aria-pressed="true" id="monitor-tab">Диагностика</button>
+            <button type="button" aria-pressed="false" id="learning-tab">Обучение</button>
+            <button type="button" aria-pressed="false" id="listeners-tab">Слушатели</button>
+        </nav>
+        <section id="monitor" hidden>
+            <div class="monitor-line">
+                <span id="monitor-status" role="status">Собираем показатели…</span>
+                <button class="profile-action" id="monitor-refresh">Обновить</button>
+            </div>
+            <div id="monitor-credit-row" hidden>
+                <div><small>Сейчас играет</small><strong id="monitor-song"></strong></div>
+                <button type="button" class="learn-credit" id="monitor-credit">Засчитать</button>
+            </div>
+            <div id="monitor-content"></div>
+        </section>
+        <div id="people-list" aria-live="polite"></div>
+        <footer id="people-nav" hidden><button class="profile-action" id="people-prev">Назад</button><button class="profile-action" id="people-next">Далее</button></footer>
+    </dialog>
+    <aside id="update-notice" role="status" hidden>
+        <strong id="release-name"></strong>
+        <button class="profile-action" id="open-release">К релизу</button>
+        <button class="profile-icon" aria-label="Скрыть" id="dismiss-release">×</button>
+    </aside>
     <audio id="audio-player" preload="none"></audio>
     <script src="/static/vendor/hls.light.min.js"></script>
-    <script src="/static/app.js?v=75"></script>
-    <script src="/static/accounts.js?v=72"></script>
+    <script src="/static/app.js?v=89"></script>
+    <script src="/static/sonic.js?v=2"></script>
+    <script src="/static/mood.js?v=4"></script>
+    <script src="/static/accounts.js?v=85"></script>
 </body>
 </html>

@@ -102,6 +102,17 @@ internal sealed class PlayerWindow : Form
     private Point? miniPosition;
     private bool miniReady;
 
+    private void UpdateMemoryTarget(WebView2 browser)
+    {
+        if (closing.IsCancellationRequested || browser.IsDisposed || browser.CoreWebView2 == null) return;
+        try {
+            browser.CoreWebView2.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low;
+        }
+        catch (NotImplementedException) { } // Older WebView2 runtimes.
+        catch (COMException) { }
+        catch (InvalidOperationException) { }
+    }
+
     [DllImport("user32.dll")]
     private static extern bool ReleaseCapture();
     [DllImport("user32.dll")]
@@ -143,6 +154,7 @@ internal sealed class PlayerWindow : Form
         {
             await view.EnsureCoreWebView2Async(environment);
             if (mini != window || closing.IsCancellationRequested) return;
+            UpdateMemoryTarget(view);
             var core = view.CoreWebView2;
             core.Settings.IsZoomControlEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = false;
@@ -165,7 +177,7 @@ internal sealed class PlayerWindow : Form
                     if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                     Activate();
                 }
-                else if (msg == "ready" || msg == "next" || msg == "prev" || msg == "toggle" || msg.StartsWith("seek:") || msg.StartsWith("like:")) {
+                else if (msg == "ready" || msg == "next" || msg == "prev" || msg == "toggle" || msg.StartsWith("seek:") || msg.StartsWith("like:") || msg.StartsWith("dislike:")) {
                     if (msg == "ready") miniReady = true;
                     main.CoreWebView2.PostWebMessageAsString(msg);
                 }
@@ -215,6 +227,7 @@ internal sealed class PlayerWindow : Form
             await browser.EnsureCoreWebView2Async(environment);
             if (closing.IsCancellationRequested)
                 return;
+            UpdateMemoryTarget(browser);
             browser.CoreWebView2.NavigationStarting += (sender, args) =>
             {
                 Uri target;

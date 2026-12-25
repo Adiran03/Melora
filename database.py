@@ -56,6 +56,12 @@ def normalize_sig(artist: str, title: str) -> str:
 def normalize_artist(artist: str) -> str:
     return re.sub(r"[^a-zа-яё0-9]+", "", (artist or "").split(",")[0].split("&")[0].lower())
 
+def learning_key(artist, title):
+    # Match the recording across providers. Preserve names outside the
+    # Cyrillic/Latin alphabet if normalization would collapse them to "".
+    a, t = normalize_sig(artist, title).split("::")
+    return (a or artist.strip().lower()) + "::" + (t or title.strip().lower())
+
 def init_db(path=None):
     path = path if path is not None else current_database()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -107,6 +113,25 @@ def init_db(path=None):
                 disliked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
+            CREATE TABLE IF NOT EXISTS sonic_features (
+                video_id TEXT PRIMARY KEY, track_json TEXT NOT NULL, features TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS wave_feedback (
+                artist TEXT NOT NULL, signature TEXT NOT NULL, source TEXT NOT NULL,
+                enjoyed INTEGER NOT NULL, created TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS learning_exclusions (
+                signature TEXT PRIMARY KEY, artist TEXT NOT NULL, title TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS listening_tracks (
+                video_id TEXT PRIMARY KEY, artist TEXT NOT NULL, title TEXT NOT NULL,
+                duration TEXT NOT NULL, direct_ms INTEGER NOT NULL DEFAULT 0,
+                wave_ms INTEGER NOT NULL DEFAULT 0, selected INTEGER DEFAULT 0,
+                suggestions TEXT, saved_at TIMESTAMP
+            );
+
             CREATE TABLE IF NOT EXISTS taste_history (
                 video_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -149,6 +174,13 @@ def init_db(path=None):
                 FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE
             );
         """)
+        # 0.1.34 saved only normalized signatures. Preserve old votes without
+        # presenting a guessed song title in the owner's activity log.
+        feedback_columns = {r[1] for r in conn.execute("PRAGMA table_info(wave_feedback)")}
+        for column in ("title", "reason", "manual_id", "manual_video"):
+            if column not in feedback_columns:
+                conn.execute(f"ALTER TABLE wave_feedback ADD COLUMN {column} TEXT")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS feedback_manual_id ON wave_feedback(manual_id)")
         conn.execute("DELETE FROM stream_map WHERE updated_at < datetime('now', '-2 hours')")
 
 def get_appearance(path):
@@ -172,11 +204,19 @@ def profile_stats(path):
         return {"likes": likes, "seconds": total[0] // 1000 if total else 0}
 
 
-def add_listening_time(milliseconds):
+def add_listening_time(milliseconds, track=None, wave=False):
     with get_conn() as conn:
         conn.execute("""INSERT INTO playback_total(id, milliseconds) VALUES (1, ?)
                         ON CONFLICT(id) DO UPDATE SET milliseconds = milliseconds + excluded.milliseconds""",
                      (milliseconds,))
+        if not track or not all(track.get(k) for k in ("video_id", "title", "artist")):
+            return
+        conn.execute('''INSERT INTO listening_tracks(video_id,artist,title,duration,direct_ms,wave_ms)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(video_id) DO UPDATE SET
+            direct_ms=direct_ms+excluded.direct_ms, wave_ms=wave_ms+excluded.wave_ms,
+            duration=CASE WHEN excluded.duration='' THEN duration ELSE excluded.duration END''',
+            (track["video_id"], track["artist"], track["title"], track.get("duration") or "",
+             0 if wave else milliseconds, milliseconds if wave else 0))
 
 
 def get_liked_ids() -> set:
@@ -279,26 +319,100 @@ def record_play(track: dict):
             (vid, track.get("title", ""), track.get("artist", ""), track.get("thumbnail", ""), track.get("duration", ""))
         )
 
+def set_learning(path, artist, title, enabled):
+    key = learning_key(artist, title)
+    with get_conn(path) as conn:
+        if enabled:
+            conn.execute("DELETE FROM learning_exclusions WHERE signature=?", (key,))
+        else:
+            conn.execute("INSERT OR IGNORE INTO learning_exclusions VALUES(?,?,?)", (key, artist, title))
+
+
+def _excluded(conn):
+    return {r[0] for r in conn.execute("SELECT signature FROM learning_exclusions")}
+
+
+def learning_exclusions(path):
+    with get_conn(path) as conn:
+        return list(_excluded(conn))
+
+
+def record_feedback(artist, title, source, enjoyed, reason=None, *, manual_id=None, manual_video=None):
+    with get_conn() as conn:
+        conn.execute("""INSERT INTO wave_feedback(artist,signature,source,enjoyed,title,reason,manual_id,manual_video)
+                        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(manual_id) DO NOTHING""",
+                     (artist, normalize_sig(artist, title), source, int(enjoyed), title, reason, manual_id, manual_video))
+        conn.execute("DELETE FROM wave_feedback WHERE rowid NOT IN "
+                     "(SELECT rowid FROM wave_feedback ORDER BY rowid DESC LIMIT 320)")
+
+
+def wave_feedback(path=None, *, details=False, history=False):
+    # History retains muted reactions for undo. The ranker only sees active rows.
+    fields = "artist,signature,source,enjoyed"
+    if details or history:
+        fields += ",rowid AS seq,title,unixepoch(created) AS stamp"
+    if history:
+        fields += ",reason,manual_id IS NOT NULL AS manual"
+    with get_conn(path) as conn:
+        where = "created >= datetime('now','-30 days')"
+        if not history:
+            conn.create_function("learning_key", 2, learning_key)
+            where += """ AND (CASE WHEN title IS NULL THEN signature ELSE learning_key(artist,title) END)
+                         NOT IN (SELECT signature FROM learning_exclusions)"""
+        rows = conn.execute(f"SELECT {fields} FROM wave_feedback WHERE {where} ORDER BY rowid DESC LIMIT 320").fetchall()
+        if history:
+            ignored = [dict(r) for r in conn.execute("SELECT * FROM learning_exclusions ORDER BY rowid DESC")]
+            return rows, ignored
+        return rows
+
+
+def feedback_key(row):
+    return learning_key(row["artist"], row["title"]) if row["title"] else row["signature"]
+
+
 def get_taste_seeds() -> list[dict]:
     dis = get_dislike_filters()
     likes = get_likes()
     with get_conn() as conn:
+        ignored = _excluded(conn)
         history = [dict(row) for row in conn.execute(
             """SELECT video_id, title, artist, play_count FROM taste_history
                ORDER BY last_played DESC, rowid DESC"""
         )]
+        timed = [dict(row) for row in conn.execute(
+            "SELECT video_id,artist,title,duration,direct_ms,wave_ms FROM listening_tracks ORDER BY direct_ms+wave_ms DESC"
+        )]
+        # A manual positive can arrive before a single second has been logged.
+        # Only the most recent reaction for that recording can grant this boost.
+        manual = {}
+        for row in conn.execute("""SELECT signature, artist, title, manual_video AS video_id
+                                   FROM wave_feedback WHERE created >= datetime('now','-30 days')
+                                   ORDER BY rowid DESC"""):
+            manual.setdefault(row["signature"], dict(row) if row["video_id"] else None)
+        manual = {sig: t for sig, t in manual.items() if t}
+    totals = {}
+    for row in timed:
+        sig = normalize_sig(row["artist"], row["title"])
+        direct, wave = totals.get(sig, (0, 0))
+        totals[sig] = direct + row["direct_ms"], wave + row["wave_ms"]
     seeds = []
     seen = set()
-    for track in (*likes, *history):
+    for track in (*likes, *timed, *history, *manual.values()):
+        if learning_key(track["artist"], track["title"]) in ignored:
+            continue
         signature = normalize_sig(track["artist"], track["title"])
         if track["video_id"] in dis["ids"] or signature in dis["sigs"] or signature in seen:
             continue
         seen.add(signature)
+        if signature in manual:
+            track["manual_positive"] = True
+        if signature in totals:
+            track["direct_ms"], track["wave_ms"] = totals[signature]
         seeds.append(track)
     return seeds
 
 
-def rotate_wave_seeds(favorites, batch_size):
+def rotate_wave_seeds(favorites, batch_size, *, reserved=()):
     # Reserve the next catalogue lookups atomically, including after a restart.
     by_id = {track["video_id"]: (key, track) for key, tracks in favorites.items() for track in tracks}
     if not by_id:
@@ -309,10 +423,18 @@ def rotate_wave_seeds(favorites, batch_size):
             LEFT JOIN wave_seed_rotation AS rotation ON rotation.video_id = likes.video_id
             ORDER BY rotation.rowid, random()""")
         waiting = [by_id[row["video_id"]] for row in rows if row["video_id"] in by_id]
+        # Never starve an artist with a large back catalogue. The oldest
+        # waiting song always gets one slot, even if its artist was just used.
+        reserved_ids = {t["video_id"] for _, t in reserved}
+        waiting = [pair for pair in waiting if pair[1]["video_id"] not in reserved_ids]
+        artists = {k for k, _ in reserved}
         batch = []
-        artists = set()
         while waiting and len(batch) < batch_size:
-            index = next((i for i, (key, _) in enumerate(waiting) if key not in artists), 0)
+            index = 0
+            if len(batch) == 1 and not any(t.get("recent_like") for _, t in (*reserved, *batch)):
+                index = next((i for i, (_, t) in enumerate(waiting) if t.get("recent_like")), 0)
+            elif batch:
+                index = next((i for i, (key, _) in enumerate(waiting) if key not in artists), 0)
             key, track = waiting.pop(index)
             artists.add(key)
             batch.append((key, track))
@@ -321,15 +443,41 @@ def rotate_wave_seeds(favorites, batch_size):
     return batch
 
 
+def rotate_listened(items, limit, *, first_page=True):
+    if not items or not limit:
+        return []
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        counts = dict(conn.execute("SELECT video_id, selected FROM listening_tracks"))
+        # First look up recent deliberate choices, rotating the rest as before.
+        def order(pair):
+            track = pair[1]
+            count = counts.get(track["video_id"], 0)
+            priority = track.get("direct_rank", 999) if first_page and not count else 999
+            return priority, (count + 1) / track["interest"]
+        items.sort(key=order)
+        batch = {}
+        for artist, track in items:
+            batch.setdefault(artist, track)
+            if len(batch) >= limit:
+                break
+        conn.executemany("UPDATE listening_tracks SET selected=selected+1 WHERE video_id=?",
+                         [(t["video_id"],) for t in batch.values()])
+    return list(batch.items())
+
+
 def wave_neighbors():
     with get_conn() as conn:
         return {row["video_id"]: json.loads(row["suggestions"]) for row in conn.execute(
-            "SELECT video_id, suggestions FROM wave_neighbors WHERE saved_at >= datetime('now', '-7 days')"
+            """SELECT video_id,suggestions FROM listening_tracks WHERE saved_at >= datetime('now','-7 days')
+               UNION ALL SELECT video_id, suggestions FROM wave_neighbors WHERE saved_at >= datetime('now', '-7 days')"""
         )}
 
 
 def save_wave_neighbors(entries):
     with get_conn() as conn:
+        conn.executemany("UPDATE listening_tracks SET suggestions=?,saved_at=CURRENT_TIMESTAMP WHERE video_id=?",
+                         [(json.dumps(rows, ensure_ascii=False), vid) for vid,rows in entries.items() if rows])
         conn.executemany(
             """INSERT OR REPLACE INTO wave_neighbors(video_id, suggestions)
                SELECT video_id, ? FROM likes WHERE video_id = ?""",
@@ -348,7 +496,7 @@ def record_wave_play(track):
 def recently_played_tracks():
     with get_conn() as conn:
         return [dict(row) for row in conn.execute(
-            """SELECT artist, title FROM (
+            """SELECT artist, title, played >= datetime('now', '-48 hours') AS cooling FROM (
                 SELECT artist, title, last_played AS played, rowid AS seq FROM taste_history
                 UNION ALL SELECT artist, title, played_at, rowid FROM wave_history
             ) ORDER BY played DESC, seq DESC"""
@@ -436,3 +584,34 @@ def remove_track_from_playlist(playlist_id: int, video_id: str):
             "DELETE FROM playlist_tracks WHERE playlist_id = ? AND video_id = ?",
             (playlist_id, video_id)
         )
+
+
+# Analyses with no sampled offsets came from the misordered Musicnn pool.
+# Ignore them in both ranking and diagnostics until playback replaces them.
+_SONIC_VALID = "json_array_length(features, '$.offsets') > 0"
+
+
+def sonic_count(conn):
+    return conn.execute("SELECT COUNT(*) FROM sonic_features WHERE " + _SONIC_VALID).fetchone()[0]
+
+
+def sonic_get(vid):
+    with get_conn() as conn:
+        row = conn.execute("SELECT features FROM sonic_features WHERE video_id=? AND " + _SONIC_VALID, (vid,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+
+def sonic_save(track, features):
+    with get_conn() as conn:
+        conn.execute("INSERT OR REPLACE INTO sonic_features VALUES(?,?,?)",
+                     (track["video_id"], json.dumps(track), json.dumps(features)))
+        conn.execute("DELETE FROM sonic_features WHERE rowid <= "
+                     "(SELECT rowid FROM sonic_features ORDER BY rowid DESC LIMIT 1 OFFSET 2000)")
+
+
+def sonic_library():
+    with get_conn() as conn:
+        ignored = _excluded(conn)
+        rows = conn.execute("SELECT track_json,features FROM sonic_features WHERE " + _SONIC_VALID + " ORDER BY rowid DESC").fetchall()
+    return [(track, json.loads(features)) for raw, features in rows
+            if (track := json.loads(raw)) and learning_key(track["artist"], track["title"]) not in ignored]

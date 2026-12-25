@@ -1,4 +1,9 @@
 import ctypes
+from collections import OrderedDict
+from http.client import HTTPException as TransportError
+import json
+import webbrowser
+import urllib.request
 from hashlib import sha256
 from typing import Literal
 from ctypes import wintypes
@@ -107,6 +112,31 @@ def _start_windows_media_hook():
         user32.TranslateMessage(ctypes.byref(msg))
         user32.DispatchMessageW(ctypes.byref(msg))
 
+_operations = {
+    "/api/recommendations": "wave", "/api/mood": "mood", "/api/search": "search",
+    "/api/soundcloud/search": "search", "/api/soundcloud/match": "match",
+    "/api/stream": "audio", "/api/artist": "artist", "/api/artist/discography": "artist",
+    "/api/accounts/community/directory": "directory",
+}
+
+
+async def _measured(request, call_next, profile=None):
+    path = request.url.path
+    op = _operations.get(path)
+    if path.startswith(("/api/soundcloud/hls/", "/api/stream/")):
+        op = "audio"
+    if not op:
+        return await call_next(request)
+    start = time.monotonic()
+    try:
+        response = await call_next(request)
+    except Exception:
+        accounts.measure(op, 500, time.monotonic()-start, profile)
+        raise
+    accounts.measure(op, response.status_code, time.monotonic()-start, profile)
+    return response
+
+
 @app.middleware("http")
 async def no_cache_middleware(request: Request, call_next):
     path = request.url.path
@@ -119,14 +149,14 @@ async def no_cache_middleware(request: Request, call_next):
             active = accounts.active_profile()
             if not active:
                 return JSONResponse({"detail": "Войдите через Telegram."}, status_code=401)
-            if path in ("/api/listening-time", "/api/search-history", "/api/appearance") and request.headers.get("x-melora-profile") != active:
+            if path in ("/api/listening-time", "/api/wave-feedback", "/api/sonic", "/api/mood", "/api/search-history", "/api/appearance") and request.headers.get("x-melora-profile") != active:
                 return JSONResponse({"detail": "Активный профиль изменился."}, status_code=409)
             scope = db.profile_database.set(accounts._profile_path(active))
             try:
-                return await call_next(request)
+                return await _measured(request, call_next, active)
             finally:
                 db.profile_database.reset(scope)
-    response = await call_next(request)
+    response = await _measured(request, call_next, request.headers.get("x-melora-profile"))
     if request.url.path.startswith("/static") or request.url.path == "/":
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
@@ -143,7 +173,16 @@ class TrackModel(BaseModel):
 class PlaylistCreateModel(BaseModel):
     name: str
 
+class WaveSeed(BaseModel):
+    video_id: str = Field(min_length=1, max_length=1024)
+    artist: str = Field(min_length=1, max_length=512)
+    title: str = Field(min_length=1, max_length=1024)
+
+
 class WaveRequest(BaseModel):
+    size: int = Field(default=engine.RADIO_LIMIT, ge=1, le=engine.RADIO_LIMIT)
+    expansion: int = Field(default=0, ge=0, le=2)
+    seed: WaveSeed | None = None
     mode: Literal["all", "ru", "foreign", "discover"] = "all"
     page: int = Field(default=0, ge=0)
     exclude: list[str] = Field(default_factory=list)
@@ -152,6 +191,7 @@ class WaveRequest(BaseModel):
 
 class PrefetchModel(BaseModel):
     video_ids: list[str]
+    durations: dict[str, str] = Field(default_factory=dict)
 
 @app.on_event("startup")
 def on_startup():
@@ -181,8 +221,9 @@ def api_recommendations():
 @app.post("/api/recommendations")
 def api_wave_page(data: WaveRequest):
     return engine.get_personalized_recommendations(
-        db.get_taste_seeds(), db.get_liked_ids(), page=data.page, exclude=set(data.exclude),
-        recent_artists=data.recent_artists, mode=data.mode,
+        [] if data.seed else db.get_taste_seeds(), set() if data.seed else db.get_liked_ids(),
+        anchor=data.seed.model_dump() if data.seed else None, page=data.page, exclude=set(data.exclude),
+        recent_artists=data.recent_artists, mode=data.mode, size=data.size, expansion=data.expansion,
     )
 
 
@@ -194,7 +235,35 @@ def api_record_history(track: TrackModel, wave: bool = False):
         db.record_play(track.model_dump())
     return {"ok": True}
 
+class WaveFeedback(BaseModel):
+    reason: str | None = Field(default=None, max_length=2000)
+    manual_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    manual_video: str | None = Field(default=None, min_length=1, max_length=1024)
+    artist: str = Field(min_length=1, max_length=512)
+    title: str = Field(min_length=1, max_length=1024)
+    # Keep historical recommendation labels separate from explicit library choices.
+    source: Literal["related", "artist", "recording", "liked", "wave", "track_wave",
+                    "likes", "playlist", "album", "artist_page", "mood", "search"]
+    enjoyed: bool
+
+
+@app.post("/api/wave-feedback")
+def api_wave_feedback(data: WaveFeedback, request: Request):
+    if (data.manual_id is None) != (data.manual_video is None) or (data.manual_id and not data.enjoyed):
+        raise HTTPException(422, "Некорректный ручной зачёт")
+    if data.manual_id:
+        accounts.record_manual_vote(request.headers.get("x-melora-profile"), data)
+        return {"ok": True}
+    if data.source == "search" and not data.enjoyed:
+        # Sampling search results does not signal a dislike.
+        return {"ok": True, "recorded": False}
+    db.record_feedback(data.artist, data.title, data.source, data.enjoyed, data.reason)
+    return {"ok": True}
+
+
 class ListeningTime(BaseModel):
+    track: TrackModel | None = None
+    wave: bool = False
     milliseconds: int = Field(ge=1, le=30000)
 
 
@@ -211,7 +280,7 @@ def api_appearance(data: Appearance):
 
 @app.post("/api/listening-time")
 def api_listening_time(data: ListeningTime):
-    db.add_listening_time(data.milliseconds)
+    db.add_listening_time(data.milliseconds, data.track.model_dump() if data.track else None, data.wave)
     return {"ok": True}
 
 
@@ -222,7 +291,7 @@ def api_add_dislike(track: TrackModel):
 
 @app.post("/api/prefetch")
 def api_prefetch(data: PrefetchModel):
-    engine.prefetch_streams(data.video_ids)
+    engine.prefetch_streams(data.video_ids, data.durations)
     return {"ok": True}
 
 class SearchHistoryRequest(BaseModel):
@@ -235,6 +304,11 @@ def api_search_history(change: SearchHistoryRequest):
     return db.search_history(change.action, change.query)
 
 
+@app.get("/api/search/hints")
+def api_artist_hints(q: str = ""):
+    return {"artists": [name for name, _ in engine._artist_matches(q.strip()[:160])]}
+
+
 @app.get("/api/search")
 def api_search(q: str = "", kind: Literal["all", "tracks", "artists"] = "all"):
     if not q.strip():
@@ -243,7 +317,7 @@ def api_search(q: str = "", kind: Literal["all", "tracks", "artists"] = "all"):
         liked_ids = db.get_liked_ids()
         res = engine.search_catalog(q.strip(), liked_ids, kind)
         tracks = res.get("tracks") or []
-        return {"tracks": tracks, "artists": res.get("artists") or []}
+        return {"tracks": tracks, "artists": res.get("artists") or [], "matched_artist": res.get("matched_artist", "")}
     except Exception:
         logger.exception("Catalog search failed")
         raise HTTPException(status_code=502, detail="Поиск временно недоступен")
@@ -255,12 +329,13 @@ def api_search_soundcloud(q: str = ""):
 
 @app.get("/api/soundcloud/match")
 def api_match_soundcloud(artist: str = "", title: str = "", duration: str = ""):
-    return {"id": engine.match_soundcloud_track(artist[:200], title[:250], duration[:15])}
+    matches = engine.soundcloud_matches(artist[:200], title[:250], duration[:15])[:2]
+    return {"id": matches[0] if matches else "", "alternatives": matches[1:]}
 
 
 @app.get("/api/artist/discography")
 def api_discography(browse_id: str = "", name: str = "", offset: int = Query(0, ge=0),
-                    source: Literal["", "apple"] = ""):
+                    source: Literal["", "apple", "deezer"] = ""):
     try:
         return engine.artist_discography(browse_id.strip(), name.strip(), offset, source)
     except (OSError, ValueError, TypeError, KeyError) as error:
@@ -342,7 +417,102 @@ def _audio_content_type(response, url: str) -> str:
     }.get(suffix, "audio/mpeg")
 
 
-def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request):
+# Only cache a short prefix of a seekable, versioned response. No audio on disk.
+_AUDIO_HEAD_LIMIT = 192 * 1024
+_heads = OrderedDict()
+_heads_lock = threading.Lock()
+
+
+def _validator(response):
+    tag = response.headers.get("ETag")
+    return tag if tag and not tag.startswith("W/") else response.headers.get("Last-Modified")
+
+
+def _save_head(url, remote, prefix, total, mime):
+    validator = _validator(remote)
+    if not validator or not total or total <= _AUDIO_HEAD_LIMIT:
+        return
+    try:
+        # Don't delay a successful availability check on a slow server.
+        deadline = time.monotonic() + 1.0
+        data = bytearray(prefix)
+        while len(data) < _AUDIO_HEAD_LIMIT and time.monotonic() < deadline:
+            chunk = remote.read1(_AUDIO_HEAD_LIMIT - len(data))
+            if not chunk:
+                return
+            data.extend(chunk)
+        if len(data) < 32768:
+            return
+    except (OSError, TransportError):
+        return
+    with _heads_lock:
+        _heads[url] = (time.monotonic() + 420, bytes(data), total, mime, validator)
+        _heads.move_to_end(url)
+        while len(_heads) > 16:
+            _heads.popitem(last=False)
+
+
+def _resume_audio(url, offset, end, size, validator):
+    headers = {"Range": f"bytes={offset}-{end}"}
+    if validator:
+        headers["If-Range"] = validator
+    response = engine.open_url_stream(url, extra_headers=headers, timeout=5)
+    if (response.status != 206 or response.headers.get("Content-Range") != f"bytes {offset}-{end}/{size}"
+            or (validator and _validator(response) != validator)):
+        response.close()
+        raise OSError("Unexpected resume range")
+    return response
+
+
+async def _audio_chunks(upstream, prefix, url, first, length, size, validator=None):
+    # Retry only the same file at the exact next byte. Never splice two recordings.
+    end = first + length - 1 if length else None
+    if upstream is not None:
+        validator = _validator(upstream)
+    offset = first + len(prefix)
+    attempts = 0
+    try:
+        yield prefix
+        while end is None or offset <= end:
+            try:
+                if upstream is None:
+                    upstream = await anyio.to_thread.run_sync(_resume_audio, url, offset, end, size, validator)
+                chunk = await anyio.to_thread.run_sync(upstream.read1, 65536)
+                if not chunk:
+                    if end is None:
+                        return
+                    raise OSError("Incomplete audio response")
+            except (OSError, TransportError) as err:
+                if isinstance(err, HTTPError):
+                    err.close()
+                if not size or end is None or attempts >= 2:
+                    raise
+                if upstream is not None:
+                    upstream.close()
+                    upstream = None
+                attempts += 1
+                await anyio.sleep(.15 * attempts)
+                continue
+            offset += len(chunk)
+            yield chunk
+    finally:
+        if upstream is not None:
+            upstream.close()
+
+
+def _prepared_response(url):
+    with _heads_lock:
+        item = _heads.pop(url, None)
+    if not item or item[0] <= time.monotonic():
+        return None
+    _, prefix, total, mime, validator = item
+    return StreamingResponse(
+        _audio_chunks(None, prefix, url, 0, total, total, validator), status_code=206,
+        headers={"Cache-Control": "no-store", "Content-Type": mime, "Accept-Ranges": "bytes",
+                 "Content-Length": str(total), "Content-Range": f"bytes 0-{total-1}/{total}"})
+
+
+def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request, duration: str = "", *, probe=False):
     if not video_id or len(video_id) > 500:
         raise HTTPException(status_code=400, detail="Некорректный идентификатор трека")
     rng = request.headers.get("range")
@@ -350,22 +520,30 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
     if rng and (not requested or not any(requested.groups())):
         raise HTTPException(status_code=416, detail="Неподдерживаемый диапазон")
     extra = {"Range": rng} if rng else {}
-    candidates = engine.get_candidate_stream_urls(video_id, artist, title)
+    candidates = engine.get_candidate_stream_urls(video_id, artist, title, duration=duration, prefetch=probe)
     deadline = time.monotonic() + 5
     range_error = None
 
     # Если сохранённый адрес устарел, ищем новый даже при наличии записи в кеше.
     for refresh in (False, True):
+        tried = []
         for cand_url in candidates:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            if not probe and rng == "bytes=0-":
+                prepared = _prepared_response(cand_url)
+                if prepared is not None:
+                    return prepared
+            tried.append(cand_url)
             response = None
             try:
                 response = engine.open_url_stream(cand_url, extra_headers=extra, timeout=min(2.5, remaining))
                 status = response.status
                 content_type = _audio_content_type(response, response.geturl())
                 content_range = response.headers.get("Content-Range")
+                first = 0
+                total = None
                 if status == 206:
                     actual = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range or "", re.ASCII)
                     if not actual:
@@ -382,6 +560,20 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
                     continue
                 if not content_type:
                     continue
+                length = int(response.headers.get("Content-Length") or 0)
+                if status == 206:
+                    if last < first or (total and last >= total) or (length and last-first+1 != length):
+                        continue
+                    length = last-first+1
+                else:
+                    total = length
+                # Reject empty sources before committing response headers.
+                prefix = response.read1(8192)
+                if not prefix or (first == 0 and prefix.lstrip().lower().startswith((
+                    b"<", b"{", b"#extm3u", b"access denied", b"forbidden", b"too many requests",
+                    b"bad gateway", b"service unavailable", b"not found", b"error 4", b"error 5",
+                ))):
+                    continue
                 headers = {"Cache-Control": "no-store", "Content-Type": content_type}
                 if status == 206 or response.headers.get("Accept-Ranges", "").lower() == "bytes":
                     headers["Accept-Ranges"] = "bytes"
@@ -389,34 +581,38 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
                     if value := response.headers.get(name):
                         headers[name] = value
                 try:
-                    engine.remember_stream(video_id, cand_url)
+                    engine.remember_stream(video_id, cand_url, duration)
                 except sqlite3.Error:
                     logger.warning("Could not cache audio source", exc_info=True)
+                if probe:
+                    if status == 206 and first == 0 and length == total:
+                        _save_head(cand_url, response, prefix, total, content_type)
+                    return True  # finally closes the origin connection
                 upstream, response = response, None
 
-                async def stream_chunks():
-                    try:
-                        while chunk := await anyio.to_thread.run_sync(upstream.read1, 65536):
-                            yield chunk
-                    finally:
-                        upstream.close()
-
                 return StreamingResponse(
-                    stream_chunks(), status_code=status, headers=headers,
+                    _audio_chunks(upstream, prefix, cand_url, first, length, total), status_code=status, headers=headers,
                     background=BackgroundTask(upstream.close),
                 )
             except HTTPError as error:
                 if error.code == 416:
                     range_error = error.headers.get("Content-Range")
                 error.close()
-            except (OSError, ValueError):
+            except (OSError, ValueError, TransportError):
                 logger.debug("Audio source unavailable", exc_info=True)
             finally:
                 if response is not None:
                     response.close()
-        if refresh or not candidates or range_error or time.monotonic() >= deadline:
+        if not range_error and rng in (None, "bytes=0-"):
+            for url in tried:
+                try:
+                    engine.forget_stream(video_id, url, duration)
+                except sqlite3.Error:
+                    logger.debug("Could not evict expired stream")
+        if refresh or not candidates:
             break
-        candidates = engine.get_candidate_stream_urls(video_id, artist, title, exclude=candidates)
+        candidates = engine.get_candidate_stream_urls(video_id, artist, title, exclude=tried,
+                                                     duration=duration, prefetch=probe)
         deadline = time.monotonic() + 3
 
     if range_error:
@@ -425,9 +621,89 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
     raise HTTPException(status_code=502, detail="Аудиоисточник недоступен")
 
 
+# A small separate budget prevents stale background work starving play/seek.
+_probe_slots = threading.BoundedSemaphore(4)
+_sc_wave_slot = threading.BoundedSemaphore(1)
+
+
+def _probe_direct(video_id, track):
+    request = Request({"type": "http", "headers": [(b"range", b"bytes=0-")]})
+    try:
+        return _proxy_audio_stream(video_id, track.artist, track.title, request, track.duration or "", probe=True)
+    except HTTPException:
+        return False
+
+
+def _prepare_audio(track):
+    vid = track.video_id
+    if vid.startswith("sc_track_"):
+        if soundcloud_hls.prepare(vid[9:]):
+            return {"id": vid, "via": "hls"}
+        if _probe_direct(vid, track):
+            return {"id": vid, "via": "direct"}
+        alternate = f"q:{track.artist} - {track.title}"
+        if track.duration and _probe_direct(alternate, track):
+            return {"id": alternate, "via": "direct"}
+    else:
+        if _probe_direct(vid, track):
+            return {"id": vid, "via": "direct"}
+        if track.artist and track.title and track.duration:
+            for alt in engine.soundcloud_matches(track.artist, track.title, track.duration)[:2]:
+                if soundcloud_hls.prepare(alt[9:]):
+                    return {"id": alt, "via": "hls"}
+                if _probe_direct(alt, track):
+                    return {"id": alt, "via": "direct"}
+    return {"via": "unavailable"}
+
+
+@app.post("/api/prepare")
+def api_prepare(track: TrackModel):
+    if not track.video_id or len(track.video_id) > 500 or not _probe_slots.acquire(blocking=False):
+        return {"via": "busy"}
+    try:
+        return _prepare_audio(track)
+    finally:
+        _probe_slots.release()
+
+
+class WaveSoundCloud(BaseModel):
+    artists: list[str] = Field(max_length=2)
+    mode: Literal["all", "discover", "foreign", "ru"]
+    exclude: list[str] = Field(default_factory=list)
+
+
+@app.post("/api/wave-soundcloud")
+def api_wave_soundcloud(data: WaveSoundCloud):
+    # A slow SC search must never block the regular recommendations.
+    if not _sc_wave_slot.acquire(blocking=False):
+        return {}
+    try:
+        start = time.monotonic()
+        checks = 0
+        for index, artist in enumerate(data.artists):
+            if time.monotonic() - start > 20:
+                break
+            for track in engine.wave_soundcloud_tracks(artist[:160], data.mode, data.exclude):
+                if checks >= 3 or time.monotonic() - start > 30:
+                    return {}
+                checks += 1
+                if soundcloud_hls.prepare(track["video_id"][9:]):
+                    return {"index": index, "track": track, "via": "hls"}
+                if _probe_direct(track["video_id"], TrackModel(**track)):
+                    return {"index": index, "track": track, "via": "direct"}
+        return {}
+    finally:
+        _sc_wave_slot.release()
+
+
+@app.post("/api/stream/change")
+def api_change_source(track: TrackModel):
+    return {"changed": engine.change_stream_source(track.video_id, track.artist, track.title, track.duration or "")}
+
+
 @app.get("/api/stream")
-def api_stream_query(request: Request, id: str = "", artist: str = "", title: str = ""):
-    return _proxy_audio_stream(id, artist, title, request)
+def api_stream_query(request: Request, id: str = "", artist: str = "", title: str = "", duration: str = ""):
+    return _proxy_audio_stream(id, artist, title, request, duration)
 
 @app.get("/api/stream/{video_id:path}")
 def api_stream_path(video_id: str, request: Request):
@@ -435,7 +711,91 @@ def api_stream_path(video_id: str, request: Request):
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
+_RELEASES = "https://github.com/Adiran03/Melora/releases/latest"
+_update_lock = threading.Lock()
+_update_cache = {}
+
+
+def _version(tag):
+    match = re.fullmatch(r"[vV]?(\d{1,6})\.(\d{1,6})\.(\d{1,6})", str(tag))
+    return tuple(map(int, match.groups())) if match else None
+
+
+@app.get("/api/updates")
+def updates(refresh: bool = False):
+    current = app.state.revision.removeprefix("installed-").split("-")[0]
+    if not _version(current):
+        current = "0.1.5"
+    with _update_lock:
+        if not refresh and _update_cache.get("until", 0) > time.monotonic():
+            return _update_cache["result"]
+        req = urllib.request.Request("https://api.github.com/repos/Adiran03/Melora/releases/latest",
+                                     headers={"User-Agent": "Melora/" + current})
+        try:
+            with accounts._http.open(req, timeout=7) as res:
+                release = json.loads(res.read(1024 * 1024))
+            latest = _version(release.get("tag_name"))
+            if not latest or release.get("draft") or release.get("prerelease"):
+                raise ValueError()
+        except (OSError, ValueError, AttributeError):
+            raise HTTPException(503, "Не удалось проверить обновления.") from None
+        result = {"current": current, "new": latest > _version(current),
+                  "latest": ".".join(map(str, latest))}
+        _update_cache.update(result=result, until=time.monotonic() + 1800)
+        return result
+
+
+@app.post("/api/updates/open")
+def open_release():
+    if not webbrowser.open(_RELEASES):
+        raise HTTPException(503, "Не удалось открыть GitHub.")
+    return {"ok": True}
+
+
+
+class SoundAnalysis(BaseModel):
+    track: TrackModel
+    bpm: int = Field(ge=0, le=240)
+    bass: float = Field(ge=0, le=1)
+    energy: float = Field(ge=0, le=1)
+    tags: list[float] = Field(min_length=50, max_length=50)
+    offsets: list[int] = Field(default_factory=list, max_length=4)
+    hits: int = Field(default=0, ge=0, le=4)
+    instrumental: int = Field(default=0, ge=0, le=4)
+    voice: Literal["present","absent","unknown"] = "unknown"
+
+
+@app.get("/api/sonic")
+def sound_analysis(id: str = Query(min_length=1, max_length=1024)):
+    return {"features": db.sonic_get(id)}
+
+
+@app.post("/api/sonic")
+def store_sound_analysis(data: SoundAnalysis):
+    if any(not 0 <= t <= 1 for t in data.tags) or not 1 <= len(data.track.video_id) <= 1024:
+        raise HTTPException(422, "Некорректный анализ")
+    db.sonic_save(data.track.model_dump(), data.model_dump(exclude={"track"}))
+    return {"ok": True}
+
+
+class MoodPrompt(BaseModel):
+    size: int = Field(default=engine.RADIO_LIMIT, ge=1, le=engine.RADIO_LIMIT)
+    prompt: str = Field(min_length=1, max_length=200)
+    page: int = Field(default=0, ge=0, le=100000)
+    exclude: list[str] = Field(default_factory=list, max_length=2000)
+    recent_artists: list[str] = Field(default_factory=list, max_length=60)
+
+
+@app.post("/api/mood")
+def mood(data: MoodPrompt):
+    return engine.mood_mix(data.prompt, set(data.exclude), data.page, data.recent_artists, size=data.size)
+
+
 if __name__ == "__main__":
     from desktop import main
 
     main(app)
+
+
+
+

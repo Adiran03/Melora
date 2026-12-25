@@ -8,14 +8,11 @@ from threading import RLock, local
 from time import monotonic
 from urllib.parse import urlsplit
 
-from yt_dlp import YoutubeDL
-from yt_dlp.networking.exceptions import HTTPError, TransportError
-from yt_dlp.utils import DownloadError, YoutubeDLError
-
 log = logging.getLogger(__name__)
 TRACK_ID = re.compile(r"[0-9]{1,20}")
 SLUG = re.compile(r"[A-Za-z0-9_-]{1,100}")
 PUBLIC_HOSTS = {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"}
+PLAYBACK_HOST = "playback.media-streaming.soundcloud.cloud"
 AUDIO_HOSTS = {"sndcdn.com", "soundcloud.com"}
 
 # Keep stalled or cancelled searches away from the player and the other catalogues.
@@ -57,7 +54,7 @@ def cdn_url(value):
         parts = urlsplit(value)
         host = parts.hostname or ""
         if parts.scheme == "https" and not parts.username and not parts.password and (
-            host in AUDIO_HOSTS or any(host.endswith("." + suffix) for suffix in AUDIO_HOSTS)
+            host == PLAYBACK_HOST or host in AUDIO_HOSTS or any(host.endswith("." + suffix) for suffix in AUDIO_HOSTS)
         ):
             return value
     except (TypeError, ValueError):
@@ -70,6 +67,13 @@ def _downloader(mode):
     if not hasattr(_downloaders, "sessions"):
         _downloaders.sessions = {}
     if mode not in _downloaders.sessions:
+        # Import on a SoundCloud worker, not during startup of every player.
+        from yt_dlp import YoutubeDL
+        from yt_dlp.extractor.soundcloud import (
+            SoundcloudIE, SoundcloudSearchIE, SoundcloudUserIE, SoundcloudSetIE,
+            SoundcloudPlaylistIE, SoundcloudUserPermalinkIE, SoundcloudRelatedIE,
+            SoundcloudTrackStationIE,
+        )
         options = {
             "quiet": True,
             "logger": QuietLogger(),
@@ -80,7 +84,6 @@ def _downloader(mode):
             "extractor_retries": 0,
             "retries": 0,
             "usenetrc": False,
-            "allowed_extractors": ["soundcloud.*"],
             "extractor_args": {"soundcloud": {"formats": (
                 {
                     "track": ["http_aac", "http_opus", "http_mp3"],
@@ -88,11 +91,19 @@ def _downloader(mode):
                 }.get(mode, ["none"])
             )}},
         }
-        _downloaders.sessions[mode] = YoutubeDL(options)
+        downloader = YoutubeDL(options, auto_init=False)
+        for extractor in (SoundcloudSearchIE, SoundcloudSetIE, SoundcloudUserIE,
+                          SoundcloudPlaylistIE, SoundcloudUserPermalinkIE, SoundcloudRelatedIE,
+                          SoundcloudTrackStationIE, SoundcloudIE):
+            downloader.add_info_extractor(extractor())
+        _downloaders.sessions[mode] = downloader
     return _downloaders.sessions[mode]
 
 
 def _extract(target, mode, consume):
+    from yt_dlp.networking.exceptions import HTTPError, TransportError
+    from yt_dlp.utils import DownloadError, YoutubeDLError
+
     for attempt in range(2):
         try:
             downloader = _downloader(mode)
@@ -121,7 +132,7 @@ def _finish(key, cache, job):
             # A brief pause on failures avoids repeatedly hitting the source during an outage.
             _catalog_cache[key] = (monotonic() + (300 if value else 5), value)
             _catalog_cache.move_to_end(key)
-            if len(_catalog_cache) > 160:
+            if len(_catalog_cache) > 48:
                 _catalog_cache.popitem(last=False)
 
 
@@ -152,7 +163,18 @@ def _run(pool, key, function, timeout, *, cache=False):
 
 def _metadata_rows(data, limit, offset=0):
     rows = (data.get("entries") or ()) if "entries" in data else (data,)
-    return [row for row in islice(rows, offset, offset + limit) if isinstance(row, dict)]
+    # Avoid retaining formats, headers, extractor objects and all thumbnail sizes.
+    result = []
+    for row in islice(rows, offset, offset + limit):
+        if not isinstance(row, dict):
+            continue
+        item = {key: row[key] for key in ("id", "url", "webpage_url", "artist", "artists",
+                "title", "uploader", "duration", "thumbnail") if key in row}
+        if not item.get("thumbnail"):
+            item["thumbnail"] = next((t["url"] for t in reversed(row.get("thumbnails") or [])
+                                      if isinstance(t, dict) and t.get("url")), "")
+        result.append(item)
+    return result
 
 
 def search_tracks(query, limit=10):

@@ -1,7 +1,7 @@
 param(
     [string]$Python = 'python',
     [string]$Iscc = 'ISCC.exe',
-    [string]$Version = '0.1.4',
+    [string]$Version = '0.1.5',
     [string]$BuildPath,
     [string]$OutputPath,
     [string]$WebViewSdk,
@@ -43,7 +43,9 @@ Remove-Item -LiteralPath "$payload\launcher\build.ps1", "$payload\launcher\Melor
 
 $versionFiles = @(
     "$project\main.py", "$project\accounts.py", "$project\soundcloud_parser.py", "$project\soundcloud_hls.py", "$project\desktop.py", "$project\database.py", "$project\music_engine.py",
-    "$project\static\index.html", "$project\static\app.js", "$project\static\style.css", "$project\static\accounts.js", "$project\static\mini.html"
+    "$project\static\index.html", "$project\static\app.js", "$project\static\style.css", "$project\static\accounts.js", "$project\static\mini.html",
+    "$project\static\mood.js", "$project\static\sonic.js", "$project\static\sonic-input.js",
+    "$project\static\sonic-worker.js", "$project\static\vendor\mtt-musicnn.bin"
 )
 $fingerprint = (($versionFiles | Get-FileHash -Algorithm SHA256).Hash -join '')
 $sha256 = [Security.Cryptography.SHA256]::Create()
@@ -55,7 +57,7 @@ $revisionPath = Join-Path $build 'app_revision.txt'
 [IO.File]::WriteAllText($revisionPath, "$Version-$revision", [Text.Encoding]::ASCII)
 
 $arguments = @('-m', 'PyInstaller', '--noconfirm', '--onedir', '--windowed', '--noupx',
-    '--name', 'Melora.Server', '--distpath', "$build\frozen", '--workpath', "$build\python",
+    '--name', 'Melora.Server', '--icon', "$project\static\melora.ico", '--distpath', "$build\frozen", '--workpath', "$build\python",
     '--specpath', $build, '--collect-submodules', 'uvicorn', '--collect-submodules', 'anyio', '--exclude-module', 'pytest',
     '--hidden-import', 'yt_dlp.extractor.soundcloud', '--copy-metadata', 'yt-dlp',
     '--add-data', "${project}\static:static", '--add-data', "${revisionPath}:.", "$project\desktop.py")
