@@ -29,10 +29,17 @@ def connection():
     if not DSN or not _slots.acquire(timeout=3):
         raise HTTPException(503, "Синхронизация пока недоступна")
     try:
-        with psycopg.connect(DSN, connect_timeout=9, options="-c statement_timeout=10000") as conn:
+        with psycopg.connect(DSN, connect_timeout=12, prepare_threshold=None) as conn:
+            conn.execute("SET LOCAL statement_timeout = '10s'")
             yield conn
     except psycopg.Error as error:
-        log.warning("Sync unavailable: %s", type(error).__name__)
+        # Never log connection strings, credentials, query arguments or addresses.
+        categories=("password authentication","invalid connection","invalid uri","invalid dsn","sslmode",
+                    "could not translate","name resolution","timeout","not supported","unsupported",
+                    "permission denied","channel binding","certificate","role","database","endpoint",
+                    "too many connections","network is unreachable","connection refused")
+        kind=next((x for x in categories if x in str(error).lower()),type(error).__name__)
+        log.warning("Library sync failure %s %s",error.sqlstate or "transport",kind)
         raise HTTPException(503, "Повторим синхронизацию позже") from None
     finally:
         _slots.release()
