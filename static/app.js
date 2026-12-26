@@ -14,7 +14,7 @@ const audio = document.getElementById("audio-player");
 const nativeHls = Boolean(audio.canPlayType("application/vnd.apple.mpegurl")) &&
     (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
         || !window.Hls?.isSupported());
-let nativeLookup = false, triedNative = false;
+let nativeLookup = false, triedNative = false, nativeManifest = "";
 const placeholderCover = "/static/cover-placeholder.svg";
 const MAX_RECOVERY_ATTEMPTS = 2;
 const MAX_WAVE_SKIPS = 3;
@@ -754,6 +754,13 @@ function recoverPlayback() {
     if (offlinePosition !== null) return;
     guardPlayback();
     const position = checkpoint();
+    if (nativeManifest && window.Hls?.isSupported()) {
+        const manifest = nativeManifest;
+        nativeManifest = "";
+        resumePosition = position;
+        attachHls(manifest);
+        return;
+    }
     if (nativeLookup) {
         nativeLookup = false;
         startAudio(position, true);
@@ -819,11 +826,13 @@ function watchBuffering() {
 
 function playAudio() {
     const request = playRequestId;
+    const source = audio.src, activeHls = hlsPlayer;
     playbackWanted = true;
     enableBeatLight();
     watchBuffering();
     audio.play().catch(error => {
-        if (request !== playRequestId || !playbackWanted || error.name === "AbortError") return;
+        if (request !== playRequestId || source !== audio.src || activeHls !== hlsPlayer ||
+                !playbackWanted || error.name === "AbortError") return;
         if (error.name === "NotAllowedError") {
             pauseAudio();
             showHud("Нажми «Воспроизвести», чтобы запустить трек");
@@ -839,7 +848,30 @@ function stopHls() {
     previous?.destroy();
 }
 
+function attachHls(manifest) {
+    stopHls();
+    // ManagedMediaSource can attach via a child <source>. A stale src wins
+    // over that child in WebKit, so clear the failed URL first.
+    audio.removeAttribute("src");
+    audio.load();
+    const hls = new window.Hls({xhrSetup:window.miniXHR,enableWorker:false, maxBufferLength:25,
+        maxMaxBufferLength:40, maxBufferSize:1024*1024, backBufferLength:10,
+        manifestLoadingTimeOut:15000, manifestLoadingMaxRetry:0, fragLoadingMaxRetry:2});
+    hlsPlayer = hls;
+    playbackWanted = true;
+    watchBuffering();
+    hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        if (hls === hlsPlayer && playbackWanted) playAudio();
+    });
+    hls.on(window.Hls.Events.ERROR, (_event, data) => {
+        if (hls === hlsPlayer && data.fatal) recoverPlayback();
+    });
+    hls.loadSource(manifest);
+    hls.attachMedia(audio);
+}
+
 function startAudio(position = 0, changed = false) {
+    nativeManifest = "";
     releaseLocalStream();
     smartTransition?.startAudio();
     cancelPlaybackTimer();
@@ -853,31 +885,19 @@ function startAudio(position = 0, changed = false) {
     if (nativeLookup) {
         triedNative = true;
         const {artist,title,duration} = currentTrack;
-        audio.src = "/api/radio.m3u8?" + new URLSearchParams({media:window.miniAudio,artist,title,duration});
+        nativeManifest = "/api/radio.m3u8?" + new URLSearchParams({media:window.miniAudio,artist,title,duration});
+        audio.src = nativeManifest;
         playAudio();
         return;
     }
     if (nativeHls && streamId.startsWith("sc_track_") && recoveryAttempts === (directFirst ? 1 : 0)) {
-        audio.src = "/api/soundcloud/hls/playlist?" + new URLSearchParams({media:window.miniAudio,id:streamId});
+        nativeManifest = "/api/soundcloud/hls/playlist?" + new URLSearchParams({media:window.miniAudio,id:streamId});
+        audio.src = nativeManifest;
         playAudio();
         return;
     }
     if (streamId.startsWith("sc_track_") && recoveryAttempts === (directFirst ? 1 : 0) && window.Hls?.isSupported()) {
-        // Audio has a much lower bitrate than the default HLS video buffer expects.
-        const hls = new window.Hls({xhrSetup:window.miniXHR,enableWorker:false, maxBufferLength:25,
-            maxMaxBufferLength:40, maxBufferSize:1024*1024, backBufferLength:10,
-            manifestLoadingTimeOut:15000, manifestLoadingMaxRetry:0, fragLoadingMaxRetry:2});
-        hlsPlayer = hls;
-        playbackWanted = true;
-        watchBuffering();
-        hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-            if (hls === hlsPlayer && playbackWanted) playAudio();
-        });
-        hls.on(window.Hls.Events.ERROR, (_event, data) => {
-            if (hls === hlsPlayer && data.fatal) recoverPlayback();
-        });
-        hls.loadSource("/api/soundcloud/hls/playlist?id=" + encodeURIComponent(streamId));
-        hls.attachMedia(audio);
+        attachHls("/api/soundcloud/hls/playlist?id=" + encodeURIComponent(streamId));
         return;
     }
     audio.src = recoveryAttempts ? `${url}&retry=${recoveryAttempts}` : url;
