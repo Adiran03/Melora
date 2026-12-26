@@ -1,0 +1,58 @@
+#account-management,.profile-management:has(#share),.version-row,#mini-toggle,.mini-more,#listeners-tab {display:none!important}
+.mini-info {margin:14px 0 4px;color:var(--text-sub);font-size:13px;line-height:1.55}
+#mini-warning {position:fixed;top:10px;left:5%;right:5%;margin:auto;width:fit-content;max-width:90%;z-index:5000;background:var(--surface);color:var(--text-main);padding:10px 16px;border:1px solid var(--accent);border-radius:16px;font-size:13px}
+body {height:100dvh}
+@media (max-width:850px) {
+ :root,:root[data-theme] {--edge:10px;--side:0px;--header-height:60px;--dock-height:65px;--safe:max(8px,env(safe-area-inset-bottom),var(--tg-content-safe-area-inset-bottom,0px));--nav-h:calc(68px + var(--safe))}
+ body {min-width:0;overscroll-behavior:none}
+ .top-nav {padding:0 12px;gap:8px;grid-template-columns:30px minmax(0,1fr) auto;z-index:70}
+ .brand {font-size:0;gap:0;padding:0}
+ .top-right-slot {gap:3px}
+ .dock-search-zone {min-width:0;min-height:37px;padding:0 10px}
+ .dock-search-zone input,#mood-text,.modal input {min-width:0;font-size:16px}
+ .dock-search-zone input::placeholder {font-size:13px}
+ #recent-searches {position:fixed;top:56px;left:10px;right:10px;width:auto;max-height:58dvh;overflow:auto}
+ .top-pills {position:fixed;inset:auto 10px var(--safe);width:auto;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));height:60px;padding:4px;gap:1px;overflow:visible;border-radius:22px;background:var(--surface);box-shadow:0 4px 20px #0002;z-index:101}
+ .top-pills {width:calc(100vw - 20px);justify-self:stretch}
+ .top-pills .pill-btn {font-size:10px;line-height:1.2;flex-direction:column;justify-content:center;gap:4px;height:50px;padding:0;letter-spacing:-.02em;min-width:0}
+ .top-pills .pill-btn span {display:block!important;white-space:nowrap}
+ .top-pills .pill-btn .ico {width:21px;height:21px}
+ .top-pills .mini-more {display:flex!important}
+ .top-pills :is(#nav-playlists,#nav-queue,#nav-artists,#nav-deck) {display:none;position:absolute;right:0;width:180px;border-radius:0;height:48px;flex-direction:row;justify-content:flex-start;gap:12px;padding:0 18px;font-size:14px;background:var(--surface);color:var(--text-main);border-inline:1px solid var(--shine)}
+ .top-pills.expanded :is(#nav-playlists,#nav-queue,#nav-artists,#nav-deck) {display:flex}
+ .top-pills #nav-playlists {bottom:211px;border-radius:20px 20px 0 0;border-top:1px solid var(--shine)}
+ .top-pills #nav-artists {bottom:163px}
+ .top-pills #nav-queue {bottom:115px}
+ .top-pills #nav-deck {bottom:67px;border-radius:0 0 20px 20px;border-bottom:1px solid var(--shine)}
+ .center-stage {padding:24px 16px 18px;gap:19px;margin-bottom:var(--nav-h);align-items:center;overflow-y:auto;overflow-x:hidden;min-height:0;scrollbar-width:none}
+ .track-page,.player-hero,.player-details,.track-header {width:100%;min-width:0;max-width:100%}
+ .player-hero {gap:clamp(18px,3.8dvh,36px)}
+ #hero-cover-btn.stack {width:min(59vw,33dvh,320px)}
+ #hero-cover-btn:not(.stack) {width:min(84vw,44dvh,400px)}
+ .player-details {gap:10px}
+ #center-title {font-size:clamp(22px,6.6vw,32px)}
+ .center-artist {font-size:16px}
+ .console {width:min(100%,440px);padding:10px 12px 12px;border-radius:30px}
+ .hero-circles .main-circle {height:56px;width:56px}
+ .hero-seek {padding:0 4px}
+ .rail {width:min(100%,480px);position:static;padding:12px;border-radius:24px;min-height:0;margin:0 auto}
+ .drawer-panel {inset:calc(var(--header-height) + 2px) 8px calc(var(--nav-h) + var(--dock-height) + 8px);padding:12px 9px;border-radius:20px}
+ .drawer-head {gap:8px;padding:0 3px 8px;flex-wrap:wrap}
+ .drawer-title-wrap {gap:8px;flex-wrap:wrap;min-width:0;max-width:100%}
+ #drawer-title {font-size:18px;overflow-wrap:anywhere;white-space:normal}
+ .bottom-dock {bottom:var(--nav-h);left:8px;right:8px;padding:6px;grid-template-columns:42px minmax(0,1fr);gap:8px}
+ .bottom-dock .vol-row {display:none!important}
+ .dock-progress-zone,.dock-center-stack,.dock-now-meta {min-width:0;gap:4px}
+ .dock-transport {gap:1px}
+ .dock-side-btn {width:24px}
+ .dock-main-btn {width:34px;height:34px}
+ .dock-top-row {min-width:0}
+ .artist-turntable {display:none}
+ .artist-hero-banner {display:grid;grid-template-columns:34% minmax(0,1fr);gap:14px}
+ .ap-name {font-size:22px;overflow-wrap:anywhere}
+ .artist-index {grid-template-columns:repeat(2,minmax(0,1fr))}
+ #mood-form {gap:6px}
+ .welcome-panel {width:min(92vw,400px);padding:24px}
+}
+@media(max-width:365px) { .top-pills .pill-btn{font-size:9px} .top-right-slot #fade-toggle {display:none} }
+

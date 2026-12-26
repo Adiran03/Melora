@@ -1,12 +1,12 @@
-import ctypes
+import telegram_mini as tg
 from collections import OrderedDict
 from http.client import HTTPException as TransportError
 import json
-import webbrowser
+
 import urllib.request
 from hashlib import sha256
 from typing import Literal
-from ctypes import wintypes
+
 import os
 import logging
 import re
@@ -32,10 +32,11 @@ import music_engine as engine
 import soundcloud_parser
 import soundcloud_hls
 
-app = FastAPI(title="Melora")
+app = FastAPI(title="Melora", docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(tg.router)
 app.include_router(accounts.router)
 app.include_router(soundcloud_hls.router)
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver", urlsplit(tg.ORIGIN).hostname or "localhost"])
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 if getattr(sys, "frozen", False):
@@ -44,73 +45,6 @@ else:
     app.state.revision = sha256(b"".join(
         Path(module_file).read_bytes() for module_file in (__file__, db.__file__, engine.__file__, accounts.__file__, soundcloud_parser.__file__, soundcloud_hls.__file__)
     )).hexdigest()[:12]
-
-_media_seq = 0
-_media_action = ""
-_media_lock = threading.Lock()
-_last_hook_time = 0.0
-
-def _push_media_command(action: str):
-    global _media_seq, _media_action, _last_hook_time
-    now = time.time()
-    if now - _last_hook_time < 0.7:
-        return
-    _last_hook_time = now
-    with _media_lock:
-        _media_seq += 1
-        _media_action = action
-
-def _start_windows_media_hook():
-    if os.name != "nt":
-        return
-
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    WH_KEYBOARD_LL = 13
-    WM_KEYDOWN = 0x0100
-    WM_SYSKEYDOWN = 0x0104
-
-    VK_MAP = {
-        0xB0: "next",
-        0xB1: "prev",
-        0xB2: "stop",
-        0xB3: "toggle",
-    }
-
-    class KBDLLHOOKSTRUCT(ctypes.Structure):
-        _fields_ = [
-            ("vkCode", wintypes.DWORD),
-            ("scanCode", wintypes.DWORD),
-            ("flags", wintypes.DWORD),
-            ("time", wintypes.DWORD),
-            ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-        ]
-
-    HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
-
-    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
-    user32.SetWindowsHookExW.restype = wintypes.HHOOK
-    user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
-    user32.CallNextHookEx.restype = ctypes.c_ssize_t
-    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
-    user32.GetMessageW.restype = wintypes.BOOL
-
-    def low_level_handler(nCode, wParam, lParam):
-        if nCode >= 0 and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-            kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-            cmd = VK_MAP.get(kb.vkCode)
-            if cmd:
-                _push_media_command(cmd)
-        return user32.CallNextHookEx(None, nCode, wParam, lParam)
-
-    hook_cb = HOOKPROC(low_level_handler)
-    hook_id = user32.SetWindowsHookExW(WH_KEYBOARD_LL, hook_cb, None, 0)
-    if not hook_id:
-        return
-
-    msg = wintypes.MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-        user32.TranslateMessage(ctypes.byref(msg))
-        user32.DispatchMessageW(ctypes.byref(msg))
 
 _operations = {
     "/api/recommendations": "wave", "/api/mood": "mood", "/api/search": "search",
@@ -138,30 +72,18 @@ async def _measured(request, call_next, profile=None):
 
 
 @app.middleware("http")
-async def no_cache_middleware(request: Request, call_next):
-    path = request.url.path
-    if path.startswith("/api/"):
-        origin = request.headers.get("origin")
-        expected = f"{request.url.scheme}://{request.url.netloc}"
-        if (origin and origin != expected) or request.headers.get("sec-fetch-site") == "cross-site":
-            return JSONResponse({"detail": "Недопустимый источник запроса."}, status_code=403)
-        if not (path == "/api/accounts" or path.startswith("/api/accounts/") or path == "/api/health"):
-            active = accounts.active_profile()
-            if not active:
-                return JSONResponse({"detail": "Войдите через Telegram."}, status_code=401)
-            if path in ("/api/listening-time", "/api/wave-feedback", "/api/sonic", "/api/mood", "/api/search-history", "/api/appearance") and request.headers.get("x-melora-profile") != active:
-                return JSONResponse({"detail": "Активный профиль изменился."}, status_code=409)
-            scope = db.profile_database.set(accounts._profile_path(active))
-            try:
-                return await _measured(request, call_next, active)
-            finally:
-                db.profile_database.reset(scope)
-    response = await _measured(request, call_next, request.headers.get("x-melora-profile"))
-    if request.url.path.startswith("/static") or request.url.path == "/":
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
+async def access(request: Request, call_next):
+    if request.method not in ("GET", "HEAD"):
+        size = request.headers.get("content-length", "")
+        limit = 4600000 if request.url.path == "/api/telegram/session" else 131072
+        if not size.isdecimal() or len(size)>9 or int(size)>limit:
+            return JSONResponse({}, status_code=413)
+    response = await tg.guard(request, call_next, _measured)
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "no-store"
     return response
+
 
 class TrackModel(BaseModel):
     video_id: str
@@ -194,23 +116,19 @@ class PrefetchModel(BaseModel):
     durations: dict[str, str] = Field(default_factory=dict)
 
 @app.on_event("startup")
-def on_startup():
-    db.init_db()
-    accounts.initialize()
-    threading.Thread(target=_start_windows_media_hook, daemon=True).start()
+async def startup():
+    await tg.initialize()
+    if os.getenv("MINI_CATALOG_CHECK") == "1":
+        threading.Thread(target=check_catalog, daemon=True).start()
+
 
 @app.get("/")
 def index():
     return FileResponse(STATIC_DIR / "index.html")
 
-@app.get("/api/media-poll")
-def api_media_poll():
-    with _media_lock:
-        return {"seq": _media_seq, "action": _media_action}
-
 @app.get("/api/health")
 def api_health():
-    return {"app": "Melora", "ready": True, "revision": app.state.revision}
+    return {"app": "Melora", "ready": True, "telegram": tg.configured, "bot": tg.name, "revision": app.state.revision}
 
 
 @app.get("/api/recommendations")
@@ -291,7 +209,7 @@ def api_add_dislike(track: TrackModel):
 
 @app.post("/api/prefetch")
 def api_prefetch(data: PrefetchModel):
-    engine.prefetch_streams(data.video_ids, data.durations)
+    engine.prefetch_streams(data.video_ids[:2], data.durations)
     return {"ok": True}
 
 class SearchHistoryRequest(BaseModel):
@@ -711,48 +629,6 @@ def api_stream_path(video_id: str, request: Request):
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-_RELEASES = "https://github.com/Adiran03/Melora/releases/latest"
-_update_lock = threading.Lock()
-_update_cache = {}
-
-
-def _version(tag):
-    match = re.fullmatch(r"[vV]?(\d{1,6})\.(\d{1,6})\.(\d{1,6})", str(tag))
-    return tuple(map(int, match.groups())) if match else None
-
-
-@app.get("/api/updates")
-def updates(refresh: bool = False):
-    current = app.state.revision.removeprefix("installed-").split("-")[0]
-    if not _version(current):
-        current = "0.1.5"
-    with _update_lock:
-        if not refresh and _update_cache.get("until", 0) > time.monotonic():
-            return _update_cache["result"]
-        req = urllib.request.Request("https://api.github.com/repos/Adiran03/Melora/releases/latest",
-                                     headers={"User-Agent": "Melora/" + current})
-        try:
-            with accounts._http.open(req, timeout=7) as res:
-                release = json.loads(res.read(1024 * 1024))
-            latest = _version(release.get("tag_name"))
-            if not latest or release.get("draft") or release.get("prerelease"):
-                raise ValueError()
-        except (OSError, ValueError, AttributeError):
-            raise HTTPException(503, "Не удалось проверить обновления.") from None
-        result = {"current": current, "new": latest > _version(current),
-                  "latest": ".".join(map(str, latest))}
-        _update_cache.update(result=result, until=time.monotonic() + 1800)
-        return result
-
-
-@app.post("/api/updates/open")
-def open_release():
-    if not webbrowser.open(_RELEASES):
-        raise HTTPException(503, "Не удалось открыть GitHub.")
-    return {"ok": True}
-
-
-
 class SoundAnalysis(BaseModel):
     track: TrackModel
     bpm: int = Field(ge=0, le=240)
@@ -791,10 +667,23 @@ def mood(data: MoodPrompt):
     return engine.mood_mix(data.prompt, set(data.exclude), data.page, data.recent_artists, size=data.size)
 
 
-if __name__ == "__main__":
-    from desktop import main
+def check_catalog():
+    # Only public metadata, never a user's library or listening history.
+    try:
+        rows = engine.get_personalized_recommendations([], set(), size=5)["tracks"]
+        tracks = engine.search_catalog("Men I Trust Numb", set(), "all").get("tracks", [])
+        samples = (tracks[:1] + rows[:2])
+        playable = any(_prepare_audio(TrackModel(**track)).get("via") in ("direct", "hls")
+                       for track in samples)
+        logging.getLogger("uvicorn.error").info("Mini catalog wave=%d search=%d audio=%s",
+                                               len(rows), len(tracks), playable)
+    except Exception as exc:
+        logging.getLogger("uvicorn.error").warning("Mini catalog check: %s", type(exc).__name__)
 
-    main(app)
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8000, access_log=False)
 
 
 

@@ -2,8 +2,9 @@
 <html lang="ru" data-theme="dark">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title>Melora</title>
+    <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
     <link rel="icon" href="/static/melora.ico">
     <script>
         try {
@@ -12,6 +13,7 @@
         } catch {}
     </script>
     <link rel="stylesheet" href="/static/style.css?v=84">
+    <link rel="stylesheet" href="/static/telegram.css">
 </head>
 <body data-session="checking">
     <main id="welcome" class="welcome" aria-labelledby="welcome-title">
@@ -399,6 +401,7 @@
         <button class="profile-icon" aria-label="Скрыть" id="dismiss-release">×</button>
     </aside>
     <audio id="audio-player" preload="none"></audio>
+    <script src="/static/telegram.js"></script>
     <script src="/static/vendor/hls.light.min.js"></script>
     <script src="/static/app.js?v=89"></script>
     <script src="/static/sonic.js?v=2"></script>

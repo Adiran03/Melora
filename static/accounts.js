@@ -329,7 +329,7 @@
         if (profile.avatar) {
             const photo = document.createElement("img");
             photo.alt = "";
-            photo.src = "data:image/jpeg;base64," + profile.avatar;
+            photo.src = profile.avatar;
             photo.onerror = () => photo.remove();
             avatar.append(photo);
         }
@@ -587,7 +587,7 @@
     function privacy(data) {
         clearTimeout(panelTimer);
         const version = ++panelGeneration;
-        byId("listeners-tab").hidden = !data.owner;
+        byId("listeners-tab").hidden = true;
         applyPanel(!!(data.owner || data.panel), data);
         if (!data.owner && data.panel_check) void renewPanel(active, version);
         sharing = !!data.sharing;
@@ -1312,11 +1312,11 @@
     }
     byId("check-version").onclick = () => checkUpdates(true);
     byId("open-release").onclick = openUpdate;
-    setInterval(() => checkUpdates(), 21600000);
+
 
 
     dialog.addEventListener("close", () => sessionStorage.removeItem("openPeople"));
-    void loadProfile(false).then(() => {
+    void window.miniReady.then(() => loadProfile(false)).then(() => {
         const requested = sessionStorage.getItem("openPeople");
         sessionStorage.removeItem("openPeople");
         if (active && requested === active) {
@@ -1326,7 +1326,7 @@
                 byId("listeners-tab").click();
             }
         }
-        void checkUpdates();
+
         void sync("sync");
     });
 })();

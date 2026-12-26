@@ -368,7 +368,7 @@ function syncSearchExitButtons() {
 
 function buildStreamUrl(track) {
     if (!track) return "";
-    return `/api/stream?id=${encodeURIComponent(track.video_id || "")}&artist=${encodeURIComponent(track.artist || "")}&title=${encodeURIComponent(track.title || "")}&duration=${encodeURIComponent(track.duration || "")}`;
+    return `/api/stream?media=${window.miniAudio}&id=${encodeURIComponent(track.video_id || "")}&artist=${encodeURIComponent(track.artist || "")}&title=${encodeURIComponent(track.title || "")}&duration=${encodeURIComponent(track.duration || "")}`;
 }
 
 function showCustomDialog({ title, placeholder = "", text = "", isPrompt = false }) {
@@ -804,7 +804,7 @@ function startAudio(position = 0, changed = false) {
     const directFirst = preferDirectStream === streamId;
     if (streamId.startsWith("sc_track_") && recoveryAttempts === (directFirst ? 1 : 0) && window.Hls?.isSupported()) {
         // Audio has a much lower bitrate than the default HLS video buffer expects.
-        const hls = new window.Hls({enableWorker:false, maxBufferLength:25,
+        const hls = new window.Hls({xhrSetup:window.miniXHR,enableWorker:false, maxBufferLength:25,
             maxMaxBufferLength:40, maxBufferSize:1024*1024, backBufferLength:10,
             manifestLoadingTimeOut:15000, manifestLoadingMaxRetry:0, fragLoadingMaxRetry:2});
         hlsPlayer = hls;
@@ -3015,7 +3015,6 @@ async function pollMediaCommands() {
     } catch {}
     finally { setTimeout(pollMediaCommands, 300); }
 }
-pollMediaCommands();
 
 document.addEventListener("keydown", (e) => {
     if (document.body.dataset.session !== "signed-in" || document.getElementById("account-dialog").open) return;
@@ -3481,7 +3480,7 @@ function createSmartTransition(){
             }
             deck.addEventListener("error",()=>{if(state===s){failedRequest=playRequestId;cancel();}});
             if(next.hls){
-                s.hls=new window.Hls({enableWorker:false,maxBufferLength:14,maxMaxBufferLength:24,
+                s.hls=new window.Hls({xhrSetup:window.miniXHR,enableWorker:false,maxBufferLength:14,maxMaxBufferLength:24,
                     maxBufferSize:512*1024,backBufferLength:0,manifestLoadingMaxRetry:0,fragLoadingMaxRetry:1});
                 s.hls.on(window.Hls.Events.ERROR,(_,data)=>{
                     if(state===s&&data.fatal){failedRequest=playRequestId;cancel();}
