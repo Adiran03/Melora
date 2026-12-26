@@ -786,6 +786,13 @@ def check_catalog():
                     log.info("Mini playback native%d=%d bytes=%d parts=%d",i,segment.status_code,len(segment.body),len(refs))
             except HTTPException as error:
                 log.info("Mini playback native%d=%d", i, error.status_code)
+                query = f"{engine._search_key(artist)} {engine._search_key(title)}"
+                rows = soundcloud_parser.search_tracks(query,limit=30,playback=True)
+                seconds = engine._parse_duration_sec(duration)
+                close = sum(abs((row.get("duration") or 0)-seconds)<=4 for row in rows)
+                names = engine._release_credits(artist,title,seconds)
+                log.info("Mini playback sample%d rows=%d close=%d credits=%d matches=%d", i,
+                         len(rows),close,len(names),len(engine.soundcloud_matches(artist,title,duration)))
         mood_tracks = engine.mood_mix("Для работы без слов",set())["tracks"]
         log.info("Mini playback focus=%d", len(mood_tracks))
         radio = engine.get_personalized_recommendations([], set(), recent_artists=[artist],
