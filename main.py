@@ -768,7 +768,7 @@ def check_catalog():
     try:
         db.init_db()
         for i, (artist, title, duration) in enumerate((
-                ("Big Baby Tape", "Windows", "3:50"),
+                ("Big Baby Tape", "Windows", "2:53"),
                 ("Slava Marlow", "Снова я напиваюсь", "1:57"),
                 ("Drake", "God's Plan", "3:18"),
                 ("9mice", "LMFAO", "2:34"),

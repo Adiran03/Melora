@@ -114,11 +114,12 @@ class MiniPlayback(unittest.TestCase):
 
     def test_collaboration_requires_correct_release(self):
         self.mock("_apple_songs", return_value=[
-            dict(artistName="Big Baby Tape & kizaru",trackName="Windows",trackTimeMillis=230000)])
-        rows = [dict(id="13", title="WINDOWS BIG BABY TAPE KIZARU",duration=230),
-                dict(id="14", title="Big Baby Tape Kizaru - Windows Remix",duration=230)]
+            dict(artistName="Big Baby Tape & kizaru",trackName="Windows",trackTimeMillis=173000)])
+        rows = [dict(id="13", title="WINDOWS BIG BABY TAPE KIZARU",duration=173),
+                dict(id="14", title="Big Baby Tape Kizaru - Windows Remix",duration=173)]
         with patch.object(engine.soundcloud, "search_tracks", return_value=rows):
-            self.assertEqual(engine.soundcloud_matches("Big Baby Tape","Windows","3:50"), ["sc_track_13"])
+            self.assertEqual(engine.soundcloud_matches("Big Baby Tape","Windows","2:53"), ["sc_track_13"])
+            self.assertEqual(engine.soundcloud_matches("Big Baby Tape","Windows","3:50"), [])
 
     def catalogs(self):
         self.mock("_deezer_rows", return_value=[])
