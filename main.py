@@ -733,6 +733,31 @@ def check_catalog():
                 log.info("Mini playback probe%d=%d bytes=%d", i, response.status_code, anyio.run(read_probe))
             except HTTPException as error:
                 log.info("Mini playback probe%d=%d", i, error.status_code)
+                query = f"{artist} {title}"
+                for provider in [engine._hitmotop_search, engine._muzofond_search, engine._audius_search_tracks]:
+                    songs = provider(query, set())
+                    matches = [s for s in songs if engine._matches_recording(engine._artist_key(artist),
+                            engine._recording_title(title), [s["artist"]], s["title"])]
+                    status = 0
+                    if matches:
+                        try:
+                            with engine.open_url_stream(matches[0]["_url"], {"Range":"bytes=0-"}, timeout=4) as res:
+                                status = res.status
+                        except OSError as exc:
+                            status = getattr(exc,"code", -1)
+                    log.info("Mini playback %s=%d matched=%d length=%s response=%s",provider.__name__,
+                             len(songs), len(matches), matches[0]["duration"] if matches else "-",status)
+                fallback = _prepare_audio(TrackModel(video_id=vid,artist=artist,title=title,duration=duration))
+                log.info("Mini playback fallback%d=%s", i, fallback.get("via"))
+        for endpoint in [domain+"/search?q=men%20i%20trust%20numb" for domain in engine.HITMO_DOMAINS] + [
+                "https://muzofond.fm/music/men%20i%20trust%20numb"]:
+            try:
+                with engine.open_url_stream(endpoint, timeout=4) as res:
+                    body = res.read(600000).decode("utf-8", errors="ignore")
+                    log.info("Mini playback %s status=%d length=%d meta=%d item=%d",
+                             urlsplit(endpoint).hostname,res.status,len(body),body.count("data-musmeta"),body.count("data-url="))
+            except OSError as exc:
+                log.info("Mini playback %s status=%s",urlsplit(endpoint).hostname,getattr(exc,"code", type(exc).__name__))
         mood_tracks = engine.mood_mix("Для работы без слов",set())["tracks"]
         log.info("Mini playback focus=%d", len(mood_tracks))
         radio = engine.get_personalized_recommendations([], set(), recent_artists=[artist],
