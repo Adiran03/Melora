@@ -34,6 +34,7 @@
             if (dirty) timer = setTimeout(save, 4000);
         }
     }
+    window.saveLibraryCopy = () => { dirty=true; clearTimeout(timer); timer=setTimeout(save,180); };
     window.miniXHR = (xhr, url) => {
         if (new URL(url, location.href).origin === location.origin)
             xhr.setRequestHeader("X-Melora-Session", session);
@@ -98,7 +99,7 @@
     })();
     const info = document.createElement("p");
     info.className = "mini-info";
-    info.textContent = "Melora для Telegram · Тестовая версия. Библиотека сохраняется на этом устройстве отдельно от приложения для Windows.";
+    info.textContent = "Melora для Telegram · Тестовая версия. Копия библиотеки сохраняется на устройстве.";
     el("account-management").before(info);
     const nav = document.querySelector(".top-pills");
     el("drawer-exit-search-btn").setAttribute("aria-label","Выйти из поиска");

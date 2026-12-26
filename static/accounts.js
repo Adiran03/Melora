@@ -467,6 +467,15 @@
         }
     }
 
+    window.refreshLibraryStats = async () => {
+        try {
+            const data = await request();
+            if (data.active !== active) return;
+            const minutes = Math.floor(data.seconds/60);
+            stats.replaceChildren(metric(String(data.likes), "Лайки"),
+                metric(Math.floor(minutes/60)+" ч "+minutes%60+" мин", "Время прослушивания"));
+        } catch {}
+    };
     async function loadProfile(open) {
         if (open) {
             profileStatus.textContent = "";
@@ -477,7 +486,12 @@
         try {
             await saveListening();
             render(await request());
-            if (!open && active) void loadWave(false);
+            const account = active;
+            const first = window.libraryStart(account);
+            if (!open && account) {
+                await Promise.race([first,new Promise(resolve=>setTimeout(resolve,1500))]);
+                if (active===account) void loadWave(false);
+            }
         } catch (error) {
             const status = open ? profileStatus : welcomeStatus;
             status.textContent = error.message;

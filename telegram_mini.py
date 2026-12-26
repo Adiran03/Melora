@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, WebAppInfo
 import database as db
+import library_sync
 
 router = APIRouter()
 TOKEN = os.environ["MELORA_MINI_TOKEN"]
@@ -43,7 +44,7 @@ log = logging.getLogger("uvicorn.error")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 TABLES = ("appearance", "search_history", "playback_total", "likes", "dislikes",
           "sonic_features", "wave_feedback", "learning_exclusions", "listening_tracks",
-          "taste_history", "wave_history", "playlists", "playlist_tracks", "wave_seed_rotation")
+          "taste_history", "wave_history", "playlists", "playlist_tracks", "wave_seed_rotation","library_replica")
 
 
 def validate(raw):
@@ -94,6 +95,8 @@ def restore(profile, saved):
     if profile in ready:
         return
     db.init_db(path)
+    with db.get_conn(path) as conn:
+        library_sync.init(conn)
     if saved:
         try:
             blob = base64.b64decode(saved, validate=True)
@@ -107,6 +110,7 @@ def restore(profile, saved):
                     if items:
                         slots = ",".join("?" for _ in items[0])
                         conn.executemany(f"INSERT OR REPLACE INTO {table} VALUES ({slots})", items)
+                conn.execute("UPDATE library_replica SET device=?",(secrets.token_hex(12),))
         except (ValueError, TypeError, zlib.error, sqlite3.Error):
             raise HTTPException(409, "Не удалось восстановить библиотеку. Копия сохранена.") from None
     ready.add(profile)

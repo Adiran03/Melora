@@ -2,3 +2,4 @@ fastapi
 uvicorn
 yt-dlp>=2025.10.22
 python-telegram-bot>=22.5,<23
+psycopg[binary]>=3.2,<4

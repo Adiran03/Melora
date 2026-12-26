@@ -1,4 +1,5 @@
 import telegram_mini as tg
+import sync_gateway
 from collections import OrderedDict
 from http.client import HTTPException as TransportError
 import json
@@ -34,6 +35,7 @@ import soundcloud_hls
 
 app = FastAPI(title="Melora", docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(tg.router)
+app.include_router(sync_gateway.router)
 app.include_router(accounts.router)
 app.include_router(soundcloud_hls.router)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver", urlsplit(tg.ORIGIN).hostname or "localhost"])
@@ -75,7 +77,7 @@ async def _measured(request, call_next, profile=None):
 async def access(request: Request, call_next):
     if request.method not in ("GET", "HEAD"):
         size = request.headers.get("content-length", "")
-        limit = 4600000 if request.url.path == "/api/telegram/session" else 131072
+        limit = {"/api/telegram/session":4600000, "/pc-sync/exchange":7600000}.get(request.url.path,131072)
         if not size.isdecimal() or len(size)>9 or int(size)>limit:
             return JSONResponse({}, status_code=413)
     response = await tg.guard(request, call_next, _measured)
@@ -120,6 +122,7 @@ class PrefetchModel(BaseModel):
 @app.on_event("startup")
 async def startup():
     await tg.initialize()
+    threading.Thread(target=sync_gateway.check, daemon=True).start()
     if os.getenv("MINI_CATALOG_CHECK") == "1":
         threading.Thread(target=check_catalog, daemon=True).start()
 
