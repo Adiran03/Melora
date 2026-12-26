@@ -83,7 +83,8 @@ async def access(request: Request, call_next):
     response = await tg.guard(request, call_next, _measured)
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Cache-Control"] = ("public, max-age=86400"
+    response.headers["Cache-Control"] = ("private, max-age=600" if request.url.path == "/api/cover.jpg" and response.status_code == 200
+        else "public, max-age=86400"
         if request.url.path.startswith("/static/") and request.url.path.endswith((".bin",".min.js",".png",".ico"))
         else "no-store")
     return response
@@ -134,6 +135,31 @@ def index():
 @app.get("/api/health")
 def api_health():
     return {"app": "Melora", "ready": True, "telegram": tg.configured, "bot": tg.name, "revision": app.state.revision}
+
+
+class _NoCoverRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+_cover_http = urllib.request.build_opener(_NoCoverRedirects())
+_cover_host = re.compile(r"https://(?:is\d+(-ssl)?\.mzstatic\.com|cdn-images(?:-\d+)?\.dzcdn\.net|i\d+\.sndcdn\.com)/[^\s?#\\]+\.jpe?g",re.I)
+
+
+@app.get("/api/cover.jpg")
+def lockscreen_cover(src: str = Query(max_length=1400)):
+    # WebKit's system player downloads artwork separately from the page.
+    # Only public catalogue JPEGs. Never forward the session or follow redirects.
+    if not _cover_host.fullmatch(src):
+        raise HTTPException(400)
+    try:
+        with _cover_http.open(urllib.request.Request(src, headers={"Accept":"image/jpeg"}),timeout=4) as res:
+            data = res.read(1536 * 1024 + 1)
+            if data.startswith(b"\xff\xd8\xff") and len(data) <= 1536 * 1024:
+                return Response(data, media_type="image/jpeg")
+    except (OSError,ValueError,TransportError):
+        pass
+    raise HTTPException(404)
 
 
 @app.get("/api/recommendations")
@@ -252,18 +278,26 @@ def api_search_soundcloud(q: str = ""):
 
 @app.get("/api/soundcloud/match")
 def api_match_soundcloud(artist: str = "", title: str = "", duration: str = ""):
-    matches = engine.soundcloud_matches(artist[:200], title[:250], duration[:15])[:2]
+    matches = engine.soundcloud_matches(artist[:200], title[:250], duration[:15])[:4]
     return {"id": matches[0] if matches else "", "alternatives": matches[1:]}
 
 
 @app.get("/api/radio.m3u8")
 def native_recording(request: Request, artist: str, title: str, duration: str):
     # Give WebKit one stable, authenticated URL during the original play gesture.
-    for alt in engine.soundcloud_matches(artist[:200], title[:250], duration[:15])[:2]:
+    for alt in engine.soundcloud_matches(artist[:200], title[:250], duration[:15])[:4]:
         playlist = soundcloud_hls.prepare(alt[9:], playback=True)
-        if playlist is not None:
+        if playlist is not None and _full_playlist(playlist, duration):
             return soundcloud_hls.for_player(playlist, request)
     raise HTTPException(404, "Совпадающий поток недоступен")
+
+
+def _full_playlist(playlist, duration):
+    # The catalog may report full length while the CDN only offers a preview.
+    if engine._parse_duration_sec(duration) <= 50 or b"#EXT-X-ENDLIST" not in playlist.body:
+        return True
+    parts = re.findall(rb"#EXTINF:(\d+(?:\.\d+)?)", playlist.body)
+    return not parts or sum(map(float, parts)) > 32
 
 
 @app.get("/api/artist/discography")
@@ -597,7 +631,7 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
 
 
 # A small separate budget prevents stale background work starving play/seek.
-_probe_slots = threading.BoundedSemaphore(2)
+_probe_slots = threading.BoundedSemaphore(1)
 _sc_wave_slot = threading.BoundedSemaphore(1)
 
 
@@ -612,7 +646,8 @@ def _probe_direct(video_id, track):
 def _prepare_audio(track):
     vid = track.video_id
     if vid.startswith("sc_track_"):
-        if soundcloud_hls.prepare(vid[9:]):
+        manifest = soundcloud_hls.prepare(vid[9:])
+        if manifest and _full_playlist(manifest, track.duration):
             return {"id": vid, "via": "hls"}
         if _probe_direct(vid, track):
             return {"id": vid, "via": "direct"}
@@ -622,12 +657,15 @@ def _prepare_audio(track):
     else:
         if _probe_direct(vid, track):
             return {"id": vid, "via": "direct"}
-        if track.artist and track.title and track.duration:
-            for alt in engine.soundcloud_matches(track.artist, track.title, track.duration)[:2]:
-                if soundcloud_hls.prepare(alt[9:]):
-                    return {"id": alt, "via": "hls"}
-                if _probe_direct(alt, track):
-                    return {"id": alt, "via": "direct"}
+    if track.artist and track.title and track.duration:
+        choices = [alt for alt in engine.soundcloud_matches(track.artist, track.title, track.duration)[:4] if alt != vid]
+        for alt in choices:
+            manifest = soundcloud_hls.prepare(alt[9:])
+            if manifest and _full_playlist(manifest, track.duration):
+                return {"id": alt, "via": "hls"}
+        for alt in choices[:2]:
+            if _probe_direct(alt, track):
+                return {"id": alt, "via": "direct"}
     return {"via": "unavailable"}
 
 
@@ -730,6 +768,10 @@ def check_catalog():
     try:
         db.init_db()
         for i, (artist, title, duration) in enumerate((
+                ("Big Baby Tape", "Windows", "3:50"),
+                ("Slava Marlow", "Снова я напиваюсь", "1:57"),
+                ("Drake", "God's Plan", "3:18"),
+                ("9mice", "LMFAO", "2:34"),
                 ("Валентин Стрыкало", "Кладбище самолётов", "5:54"),
                 ("Хаски", "Отопление", "4:31"),
                 ("Men I Trust", "Numb", "3:39"))):

@@ -74,6 +74,7 @@ let offlinePosition = null;
 let pausedRecovery = null;
 let switchedDirectly = false;
 let extraMatches = [];
+let retriedMatch = false;
 let autoAdvance = false;
 let lastAudiblePosition = 0;
 const failedSequence = new Set();
@@ -444,7 +445,8 @@ function coolDown(track) {
 
 function pruneWave() {
     if (!isRadio() || currentIndex < 0 || !currentTrack || waveDrops >= 3) return;
-    const idle = !playbackWanted && !audio.getAttribute("src") && !playbackRecorded && !pausedRecovery;
+    const idle = !playbackWanted && !audio.getAttribute("src") && !audio.srcObject &&
+        !playbackRecorded && !pausedRecovery && !failedSequence.has(currentTrack.video_id);
     const start = idle ? currentIndex : currentIndex + 1;
     const tail = queue.slice(start);
     // Keep an outage from draining the queue. Require a verified replacement.
@@ -468,13 +470,15 @@ function pruneWave() {
     prefetchQueueWindow(currentIndex);
 }
 
+let warming = false;
 function prefetchQueueWindow(idx) {
-    if (!queue.length || idx < 0) return;
+    if (warming || !queue.length || idx < 0) return;
     const includeCurrent = !playbackWanted && !audio.getAttribute("src");
     const start = includeCurrent ? 0 : 1;
     for (let offset = start; offset <= Math.min(3, queue.length-1); offset++) {
         const t = queue[isRadio() ? idx+offset : (idx+offset) % queue.length];
-        if (!t?.video_id || readyAudio(t)) continue;
+        if (!t?.video_id || readyAudio(t) || failedSequence.has(t.video_id)) continue;
+        warming = true;
         const pending = {until: Date.now()+46000};
         preparedAudio.set(t, pending);
         requestJson("/api/prepare", {
@@ -488,7 +492,11 @@ function prefetchQueueWindow(idx) {
             }
             preparedAudio.set(t, {...result, until:Date.now()+(result.id?165000:60000)});
             if (queue.includes(t)) pruneWave();
-        }).catch(() => { pending.until = Date.now()+10000; });
+        }).catch(() => { pending.until = Date.now()+10000; }).finally(() => {
+            warming = false;
+            prefetchQueueWindow(currentIndex);
+        });
+        break;
     }
 }
 audio.addEventListener("timeupdate", () => {
@@ -631,15 +639,7 @@ function guardPlayback() {
     const check = () => {
         if (request !== playRequestId || !playbackWanted) return;
         if (!navigator.onLine) return waitForConnection();
-        // Only shorten startup if we know a playable successor is ready.
-        // Leave the full recovery window when a song is already in progress.
-        const upcoming = currentIndex + 1;
-        const next = upcoming < queue.length ? upcoming :
-            (!isRadio() && !shuffleSession && queue.length > 1 ? 0 : -1);
-        const fast = !playbackLookup && !nativeLookup && !hlsPlayer && !alternateStreamId &&
-            (autoAdvance || isRadio()) && !playbackRecorded && next >= 0
-            && readyAudio(queue[nextPlayable(next)])?.id;
-        if (Date.now() - started >= (fast ? 8500 : 28000)) return failPlayback();
+        if (Date.now() - started >= 36000) return failPlayback();
         recoveryDeadline = setTimeout(check, 500);
     };
     recoveryDeadline = setTimeout(check, 500);
@@ -647,6 +647,7 @@ function guardPlayback() {
 
 function failPlayback() {
     if (!navigator.onLine) return waitForConnection();
+    const position = playbackRecorded ? checkpoint() : 0;
     stopRecovery();
     if (currentTrack) {
         preparedAudio.delete(currentTrack);
@@ -661,15 +662,16 @@ function failPlayback() {
     setBuffering(false);
     updateAllPlayerUI();
     if (currentTrack) failedSequence.add(currentTrack.video_id);
-    const keepQueue = isRadio() || ((queueOrigin !== "search" || autoAdvance)
-        && queue.some(t => !failedSequence.has(t.video_id)));
-    if (keepQueue && waveSkips < MAX_WAVE_SKIPS && !repeatOne) {
+    // A user-selected track stays selected. Only continue unattended radio
+    // when the next recording has actually passed the audio preflight.
+    const next = queue[nextPlayable(currentIndex + 1)];
+    if (autoAdvance && !playbackRecorded && isRadio() && readyAudio(next)?.id &&
+            waveSkips < MAX_WAVE_SKIPS && !repeatOne) {
         waveSkips++;
-        if (!autoAdvance) showHud("Трек недоступен. Включаем следующий");
         nextTrack(true);
     } else {
-        showHud(waveSkips >= MAX_WAVE_SKIPS ? "Источники не отвечают. Нажми ▶, чтобы повторить"
-            : "Запись сейчас недоступна. Нажми ▶, чтобы повторить");
+        pausedRecovery = {track: currentTrack, position, retry:true};
+        showHud("Не удалось загрузить запись. Нажми ▶, чтобы повторить");
     }
 }
 
@@ -716,12 +718,15 @@ async function findAlternateAudio(track, position) {
         }));
     }
     const query = new URLSearchParams({artist:track.artist,title:track.title,duration:track.duration || ""});
+    const failed = new Set([track.video_id,alternateStreamId]);
     const valid = id => /^sc_track_[0-9]{1,20}$/.test(id || "");
     attempts.push(requestJson("/api/soundcloud/match?" + query, {
         signal:AbortSignal.any([lookup.signal, AbortSignal.timeout(18000)])
     }).then(data => {
-        if (!valid(data?.id)) throw new Error("No exact match");
-        return data;
+        const [id,...alternatives] = [data?.id,...(data?.alternatives || [])]
+            .filter(value=>valid(value) && !failed.has(value));
+        if (!id) throw new Error("No exact match");
+        return {id, alternatives};
     }));
     const result = await Promise.any(attempts).catch(() => null);
     if (playbackLookup !== lookup) return;
@@ -740,7 +745,7 @@ async function findAlternateAudio(track, position) {
     }
     if (!result.direct) {
         alternateStreamId = result.id;
-        extraMatches = (result.alternatives || []).filter(valid).slice(0,1);
+        extraMatches = (result.alternatives || []).filter(valid).slice(0,3);
     }
     recoveryAttempts = 0;
     startAudio(position, !!result.direct);
@@ -789,6 +794,13 @@ function recoverPlayback() {
             alternateStreamId = extraMatches.shift();
             recoveryAttempts = 0;
             startAudio(position);
+            return;
+        }
+        if (!retriedMatch && currentTrack.video_id.startsWith("sc_track_") && currentTrack.duration) {
+            retriedMatch = true;
+            triedFile = true;
+            switchedDirectly = true;
+            findAlternateAudio(currentTrack, position);
             return;
         }
         // A preloaded SC fallback may have expired while queued.
@@ -945,7 +957,20 @@ audio.addEventListener("loadedmetadata", () => {
 audio.addEventListener("waiting", watchBuffering);
 audio.addEventListener("seeking", () => { smartTransition?.seek(); watchBuffering(); });
 audio.addEventListener("ended", () => {
-    if (offlinePosition !== null || playbackLookup || playbackRetryPending) return;
+    if (!audio.ended || offlinePosition !== null || playbackLookup || playbackRetryPending) return;
+    const clock = /^(\d+):(\d{2})$/.exec(currentTrack?.duration || "");
+    const expected = clock ? Number(clock[1])*60 + Number(clock[2]) : 0;
+    if (playbackWanted && expected > 50 && audio.currentTime < 32) {
+        lastAudiblePosition = resumePosition = 0;
+        playbackRecorded = false;
+        if (retriedMatch) return failPlayback();
+        retriedMatch = true;
+        nativeLookup = false;
+        nativeManifest = "";
+        triedFile = currentTrack.video_id.startsWith("sc_track_");
+        findAlternateAudio(currentTrack, 0);
+        return;
+    }
     stopRecovery();
     updateAllPlayerUI();
     if (playbackWanted && repeatOne && currentTrack && queue[currentIndex]) playAt(currentIndex);
@@ -966,6 +991,8 @@ audio.addEventListener("playing", () => {
         return;
     }
     smartTransition?.playing();
+    bindMediaControls();
+    mediaArtwork = null;
     stopRecovery();
     if (refillFailures) maintainWaveBuffer();
     failedSequence.clear();
@@ -1006,6 +1033,35 @@ function paintTransport() {
         button.innerHTML = SVG[state];
     }
     return playing;
+}
+
+function publishMetadata(track, artwork) {
+    if (!navigator.mediaSession || typeof MediaMetadata === "undefined") return;
+    const original = new URL(artwork, location.href);
+    const fallback = new URL("/static/melora-mark.png", location.href).href;
+    const meta = {title:track.title,artist:track.artist,album:track.album || "Melora"};
+    const apply = (src, sizes, type) => {
+        if (currentTrack !== track || mediaArtwork !== artwork) return;
+        try {
+            navigator.mediaSession.metadata = new MediaMetadata({...meta, artwork:[{src,sizes,type}]});
+        } catch { /* Optional on older WebViews */ }
+    };
+    mediaArtwork = artwork;
+    if (artwork === placeholderCover) return apply(fallback,"any","image/png");
+    const image = new Image();
+    const isCDN = /^https:\/\/(?:is\d+(-ssl)?\.mzstatic\.com|cdn-images(?:-\d+)?\.dzcdn\.net|i\d+\.sndcdn\.com)\//i.test(original.href);
+    const local = new URL("/api/cover.jpg",location.href);
+    local.search = new URLSearchParams({media:window.miniAudio,src:original.origin + original.pathname});
+    const useProxy = isCDN && /\.jpe?g$/i.test(original.pathname) && window.miniAudio;
+    const url = useProxy ? local.href : original.href;
+    apply(url,"any", useProxy ? "image/jpeg" : "");
+    image.onload = () => apply(image.src, image.naturalWidth+"x"+image.naturalHeight,
+        /\.jpe?g$/i.test(original.pathname) ? "image/jpeg" : "");
+    image.onerror = () => {
+        if (image.src !== original.href) image.src = original.href;
+        else apply(fallback, "any", "image/png");
+    };
+    image.src = url;
 }
 
 function updateAllPlayerUI() {
@@ -1076,16 +1132,7 @@ function updateAllPlayerUI() {
         if (session.metadata?.title !== currentTrack.title ||
             session.metadata?.artist !== currentTrack.artist ||
             mediaArtwork !== artwork) {
-            mediaArtwork = artwork;
-            try {
-                session.metadata = new MediaMetadata({
-                    title: currentTrack.title,
-                    artist: currentTrack.artist,
-                    artwork: [{ src: artwork }]
-                });
-            } catch {
-                session.metadata = null;
-            }
+            try { publishMetadata(currentTrack, artwork); } catch { /* Malformed image URL */ }
         }
         session.playbackState = isPlaying ? "playing" : "paused";
     }
@@ -1105,6 +1152,7 @@ function playAt(idx, afterUnavailable = false, position = 0, automatic = false) 
     autoAdvance = automatic || afterUnavailable;
     pausedRecovery = offlinePosition = null;
     switchedDirectly = false;
+    retriedMatch = false;
     triedFile = false;
     triedNative = false;
     extraMatches = [];
@@ -1148,8 +1196,9 @@ async function togglePlay() {
     } else if (!queue.length) {
         await loadWave(true);
     } else if (currentTrack && pausedRecovery?.track === currentTrack && queue[currentIndex] === currentTrack) {
-        const pos = pausedRecovery.position;
+        const {position:pos, retry} = pausedRecovery;
         pausedRecovery = null;
+        if (retry) return playAt(currentIndex, false, pos);
         startAudio(pos);
     } else if (isRadio() && (audio.ended || !currentTrack)) {
         await nextTrack();
@@ -3082,7 +3131,7 @@ function handleGlobalMediaCommand(cmd) {
     if (cmd === "toggle" || (cmd === "play" && !playbackWanted)) togglePlay();
     else if (cmd === "pause") pauseAudio();
     else if (cmd === "next") userNext();
-    else if (cmd === "prev") prevTrack();
+    else if (cmd === "prev") prevTrack(true);
     else if (cmd === "stop") {
         pauseAudio();
         if (Number.isFinite(audio.duration)) audio.currentTime = 0;
@@ -3164,12 +3213,18 @@ document.addEventListener("keydown", (e) => {
     }
 });
 
-if ("mediaSession" in navigator) {
+function bindMediaControls() {
+    if (!navigator.mediaSession) return;
+    for (const action of ["seekbackward","seekforward"]) {
+        try { navigator.mediaSession.setActionHandler(action, null); } catch {}
+    }
     for (const [action, command] of Object.entries({play:"play",pause:"pause",previoustrack:"prev",nexttrack:"next",stop:"stop"})) {
         try { navigator.mediaSession.setActionHandler(action, () => handleGlobalMediaCommand(command)); }
         catch { /* Optional action unsupported by this webview. */ }
     }
 }
+bindMediaControls();
+document.addEventListener("visibilitychange", bindMediaControls);
 
 function renderRail() {
     if (document.hidden || beatLight.closest("[inert]")) return;

@@ -89,6 +89,29 @@ class MiniPlayback(unittest.TestCase):
         with patch.object(engine.soundcloud, "search_tracks", return_value=rows):
             self.assertEqual(engine.soundcloud_matches("Test Band","My Song","3:00"), ["sc_track_123"])
 
+    def test_reverse_credit_and_preview(self):
+        rows = [dict(id="1",title="God's Plan - Drake",duration=199.2),
+                dict(id="2",title="Drake - God's Plan (Slowed)",duration=198),
+                dict(id="3",title="God's Plan",artists=["Drake"],duration=30)]
+        with patch.object(engine.soundcloud,"search_tracks", return_value=rows):
+            self.assertEqual(engine.soundcloud_matches("Drake","God's Plan","3:18"), ["sc_track_1"])
+        clip = main.Response("#EXTM3U\n#EXTINF:30.0,\npart\n#EXT-X-ENDLIST")
+        self.assertFalse(main._full_playlist(clip,"3:18"))
+        self.assertTrue(main._full_playlist(clip,"0:30"))
+
+    def test_cover(self):
+        from urllib.parse import quote
+        url = "/api/cover.jpg?media=" + self.url.split("media=")[1] + "&src="
+        data = b"\xff\xd8\xffimage"
+        with patch.object(main._cover_http,"open", return_value=io.BytesIO(data)) as get:
+            for bad in ["https://i1.sndcdn.com.evil.example/a.jpg","https://127.0.0.1/a.jpg",
+                        "https://i1.sndcdn.com@other.example/a.jpg"]:
+                self.assertEqual(self.client.get(url+quote(bad)).status_code,400)
+            get.assert_not_called()
+            response = self.client.get(url+quote("https://i1.sndcdn.com/a-t500x500.jpg"))
+            self.assertEqual(response.content,data)
+            self.assertEqual(response.headers["content-type"],"image/jpeg")
+
     def catalogs(self):
         self.mock("_deezer_rows", return_value=[])
         self.mock("_wave_artist_id", return_value=None)

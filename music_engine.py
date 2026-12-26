@@ -2343,6 +2343,39 @@ def _matches_recording(artist_key, expected_title, credits, title):
     return _recording_title(title) == expected_title
 
 
+def _recording_candidates(rows, artist_key, title, seconds):
+    wanted = _recording_title(title)
+    for row in rows:
+        track_id = str(row.get("id") or "")
+        track_title = row.get("title") or ""
+        length = row.get("duration")
+        if not soundcloud.TRACK_ID.fullmatch(track_id) or not isinstance(length, (int, float)):
+            continue
+        delta = abs(length - seconds)
+        if not delta <= _duration_tolerance(seconds) or (length <= 31 < seconds):
+            continue
+        credits = [name for name in (row.get("artists") or []) if isinstance(name, str)]
+        if isinstance(row.get("artist"), str):
+            credits.append(row["artist"])
+        official = any(artist_key in _credit_keys(name) for name in [*credits,row.get("uploader")]
+                       if isinstance(name,str))
+        # Metadata and reposts can use either order. Never infer identity from
+        # duration alone or strip version labels (remix, sped up, live, etc.).
+        simple = re.sub(r"\s*[\[(](?:official (?:audio|video)|prod\.? by [^)\]]+)[\])]\s*$",
+                        "", track_title, flags=re.I)
+        if official and _matches_recording(artist_key, wanted, [*credits,row.get("uploader")], simple):
+            yield (0, delta, track_id)
+            continue
+        if not official and delta > 3:
+            continue
+        for sep in re.finditer(r"\s*[-–—|]\s*", simple):
+            left, right = simple[:sep.start()], simple[sep.end():]
+            if any(_recording_title(song) == wanted and artist_key in _credit_keys(credit)
+                   for song, credit in ((left,right),(right,left))):
+                yield (int(not official), delta, track_id)
+                break
+
+
 def soundcloud_matches(artist: str, title: str, duration: str):
     artist_name = _primary_credit(artist)
     artist_key = _artist_key(artist_name)
@@ -2351,28 +2384,12 @@ def soundcloud_matches(artist: str, title: str, duration: str):
     if not artist_key or not title_key or not seconds:
         return []
 
-    matches = []
-    for row in soundcloud.search_tracks(f"{_search_key(artist_name)} {title_key}", limit=18, playback=True):
-        track_id = str(row.get("id") or "")
-        track_title = row.get("title") or ""
-        length = row.get("duration")
-        if not soundcloud.TRACK_ID.fullmatch(track_id) or not isinstance(length, (int, float)):
-            continue
-        if not abs(length - seconds) <= _duration_tolerance(seconds):
-            continue
-        credits = list(row.get("artists") or [])
-        if row.get("artist"):
-            credits.append(row["artist"])
-        credited = any(artist_key in _credit_keys(name) for name in credits if isinstance(name, str))
-        # A repost may list the uploader instead of the performer. Only accept
-        # an explicit artist prefix, an exact title and a near-identical length.
-        pair = re.split(r"\s+[-–—]\s+", track_title, maxsplit=1)
-        if len(pair) == 2 and artist_key in _credit_keys(pair[0]) and abs(length-seconds) <= 2:
-            credits.append(pair[0])
-        if _matches_recording(artist_key, _recording_title(title),
-                              [*credits, row.get("uploader")], track_title):
-            matches.append((abs(length - seconds), not credited, track_id))
-
+    query = f"{_search_key(artist_name)} {title_key}"
+    rows = soundcloud.search_tracks(query, limit=30, playback=True)
+    matches = list(_recording_candidates(rows, artist_key, title, seconds))
+    if not matches:
+        rows = soundcloud.search_tracks(f"{title_key} {_search_key(artist_name)}", limit=30, playback=True)
+        matches = list(_recording_candidates(rows, artist_key, title, seconds))
     return list(dict.fromkeys(f"sc_track_{row[2]}" for row in sorted(matches)))
 
 
