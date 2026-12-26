@@ -11,6 +11,10 @@ const SVG = {
 };
 
 const audio = document.getElementById("audio-player");
+const nativeHls = Boolean(audio.canPlayType("application/vnd.apple.mpegurl")) &&
+    (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+        || !window.Hls?.isSupported());
+let nativeLookup = false, triedNative = false;
 const placeholderCover = "/static/cover-placeholder.svg";
 const MAX_RECOVERY_ATTEMPTS = 2;
 const MAX_WAVE_SKIPS = 3;
@@ -154,7 +158,8 @@ let bassAverage = 0;
 let beatLevel = 0;
 
 async function enableBeatLight() {
-    if (!window.AudioContext) return;
+    // Connecting a native HLS element to Web Audio can mute it in WKWebView.
+    if (nativeHls || !window.AudioContext) return;
     try {
         beatContext ??= new AudioContext();
         if (beatContext.state !== "running") await beatContext.resume();
@@ -631,7 +636,8 @@ function guardPlayback() {
         const upcoming = currentIndex + 1;
         const next = upcoming < queue.length ? upcoming :
             (!isRadio() && !shuffleSession && queue.length > 1 ? 0 : -1);
-        const fast = !playbackLookup && (autoAdvance || isRadio()) && !playbackRecorded && next >= 0
+        const fast = !playbackLookup && !nativeLookup && !hlsPlayer && !alternateStreamId &&
+            (autoAdvance || isRadio()) && !playbackRecorded && next >= 0
             && readyAudio(queue[nextPlayable(next)])?.id;
         if (Date.now() - started >= (fast ? 8500 : 28000)) return failPlayback();
         recoveryDeadline = setTimeout(check, 500);
@@ -748,6 +754,11 @@ function recoverPlayback() {
     if (offlinePosition !== null) return;
     guardPlayback();
     const position = checkpoint();
+    if (nativeLookup) {
+        nativeLookup = false;
+        startAudio(position, true);
+        return;
+    }
     if (alternateStreamId.startsWith("q:") && preferDirectStream === alternateStreamId
             && currentTrack.video_id.startsWith("sc_track_")) {
         // A preflight fallback can expire. Retry the original SC transport once.
@@ -803,7 +814,7 @@ function watchBuffering() {
     const request = playRequestId;
     playbackTimer = setTimeout(() => {
         if (request === playRequestId) recoverPlayback();
-    }, hlsPlayer ? 15500 : 8000);
+    }, hlsPlayer || nativeLookup ? 15500 : 8000);
 }
 
 function playAudio() {
@@ -837,6 +848,20 @@ function startAudio(position = 0, changed = false) {
     const streamId = alternateStreamId || currentTrack.video_id;
     const url = buildStreamUrl({...currentTrack, video_id: streamId}) + (changed ? "&switch=" + Date.now() : "");
     const directFirst = preferDirectStream === streamId;
+    nativeLookup = nativeHls && !triedNative && !changed && !directFirst && !alternateStreamId &&
+        streamId.startsWith("q:") && Boolean(currentTrack.artist && currentTrack.title && currentTrack.duration);
+    if (nativeLookup) {
+        triedNative = true;
+        const {artist,title,duration} = currentTrack;
+        audio.src = "/api/radio.m3u8?" + new URLSearchParams({media:window.miniAudio,artist,title,duration});
+        playAudio();
+        return;
+    }
+    if (nativeHls && streamId.startsWith("sc_track_") && recoveryAttempts === (directFirst ? 1 : 0)) {
+        audio.src = "/api/soundcloud/hls/playlist?" + new URLSearchParams({media:window.miniAudio,id:streamId});
+        playAudio();
+        return;
+    }
     if (streamId.startsWith("sc_track_") && recoveryAttempts === (directFirst ? 1 : 0) && window.Hls?.isSupported()) {
         // Audio has a much lower bitrate than the default HLS video buffer expects.
         const hls = new window.Hls({xhrSetup:window.miniXHR,enableWorker:false, maxBufferLength:25,
@@ -1061,6 +1086,7 @@ function playAt(idx, afterUnavailable = false, position = 0, automatic = false) 
     pausedRecovery = offlinePosition = null;
     switchedDirectly = false;
     triedFile = false;
+    triedNative = false;
     extraMatches = [];
     lastAudiblePosition = position;
     alternateStreamId = "";
@@ -3134,7 +3160,7 @@ function renderRail() {
     const first = tracks[0]?.video_id || "";
     const scroll = list.dataset.first === first ? list.scrollTop : 0;
     const streamId = alternateStreamId || currentTrack?.video_id || "";
-    const signature = JSON.stringify([start, queueOrigin, streamId, tracks.map(t=>[t.video_id, Boolean(t.liked), t.thumbnail])]);
+    const signature = JSON.stringify([start, queueOrigin, streamId, nativeLookup, tracks.map(t=>[t.video_id, Boolean(t.liked), t.thumbnail])]);
     if (signature === list.dataset.signature) return;
     list.dataset.signature = signature;
     list.dataset.first = first;
@@ -3192,7 +3218,7 @@ function renderRail() {
     while (list.childElementCount > tracks.length) list.lastElementChild.remove();
     list.scrollTop = scroll;
     const source = {mood:"По настроению",wave:"Моя волна",likes:"Любимое",playlist:"Плейлист",artist:"Артист",album:"Альбом",search:"Поиск"};
-    for (const [key,value] of [["Название",currentTrack.title],["Исполнитель",currentTrack.artist],["Длительность",currentTrack.duration],["Воспроизведение",source[queueOrigin]],["Источник",streamId.startsWith("sc_track_") ? "SoundCloud" : (alternateStreamId ? "" : currentTrack.source)]]) {
+    for (const [key,value] of [["Название",currentTrack.title],["Исполнитель",currentTrack.artist],["Длительность",currentTrack.duration],["Воспроизведение",source[queueOrigin]],["Источник",nativeLookup || streamId.startsWith("sc_track_") ? "SoundCloud" : (alternateStreamId ? "" : currentTrack.source)]]) {
         if (!value) continue;
         const label = document.createElement("small");
         label.textContent = key;
@@ -3499,6 +3525,7 @@ function createSmartTransition(){
         apply();
     }
     function candidate(){
+        if (nativeHls && !beatContext) return null;
         if(!queue.length||!currentTrack||repeatOne||currentIndex<0)return null;
         const i=currentIndex+1;
         if(i>=queue.length)return null; // No prediction across refill, wrap or shuffle.

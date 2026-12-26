@@ -180,14 +180,24 @@ def prepare(track_id, *, playback=False, refresh=False):
         job.set_result((result, warmed))
 
 
+def for_player(result, request):
+    # Native HLS cannot set our X-Melora-Session header. Scope each segment to
+    # this player's media key, without changing the shared, cached manifest.
+    key = getattr(request.state, "audio_key", "")
+    if not key or result.media_type != "application/vnd.apple.mpegurl":
+        return result
+    text = re.sub(r'(/api/soundcloud/hls/part/[A-Za-z0-9_-]+)', r'\1?media=' + key, result.body.decode())
+    return Response(text, media_type=result.media_type, headers={"Cache-Control":"private, no-store"})
+
+
 @router.get("/playlist")
-def playlist(id: str = "", refresh: bool = False):
+def playlist(request: APIRequest, id: str = "", refresh: bool = False):
     match = re.fullmatch(r"sc_track_([0-9]{1,20})", id)
     if not match:
         raise HTTPException(400, "Некорректный трек SoundCloud")
     result = prepare(match[1], playback=True, refresh=refresh)
     if result is not None:
-        return result
+        return for_player(result, request)
     raise HTTPException(502, "Поток SoundCloud недоступен")
 
 
@@ -201,7 +211,7 @@ def part(ref: str, request: APIRequest):
     if byte_range and not re.fullmatch(r"bytes=\d{1,18}-\d{0,18}", byte_range):
         raise HTTPException(416, "Неподдерживаемый диапазон")
     try:
-        return _fetch(item[0], byte_range=byte_range)
+        return for_player(_fetch(item[0], byte_range=byte_range), request)
     except HTTPError as error:
         if error.code == 416:
             raise HTTPException(416, "Диапазон вышел за пределы аудио") from None

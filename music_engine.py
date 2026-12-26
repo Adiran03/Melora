@@ -300,9 +300,24 @@ def open_url_stream(url: str, extra_headers: dict | None = None, timeout: int = 
     req = urllib.request.Request(url, headers=hdrs, method="GET")
     return _OPENER.open(req, timeout=timeout)
 
+_unavailable_sources = {}
+
+
 def _http_get(url: str, timeout: int = 5) -> bytes:
-    with open_url_stream(url, timeout=timeout) as resp:
-        return resp.read()
+    host = urllib.parse.urlsplit(url).hostname
+    with _cache_lock:
+        if _unavailable_sources.get(host, 0) > time.monotonic():
+            raise OSError("Music source temporarily unavailable")
+    try:
+        with open_url_stream(url, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as error:
+        if error.code == 403 and host in {"muzofond.fm", *(urllib.parse.urlsplit(d).hostname for d in HITMO_DOMAINS)}:
+            # Don't spend every song's startup budget rechecking a blocked origin.
+            with _cache_lock:
+                _unavailable_sources[host] = time.monotonic() + 180
+        error.close()
+        raise
 
 def _clean_title(title: str) -> str:
     t = html.unescape(title or "").strip()
@@ -2337,7 +2352,7 @@ def soundcloud_matches(artist: str, title: str, duration: str):
         return []
 
     matches = []
-    for row in soundcloud.search_tracks(f"{_search_key(artist_name)} {title_key}"):
+    for row in soundcloud.search_tracks(f"{_search_key(artist_name)} {title_key}", limit=18, playback=True):
         track_id = str(row.get("id") or "")
         track_title = row.get("title") or ""
         length = row.get("duration")
@@ -2345,8 +2360,15 @@ def soundcloud_matches(artist: str, title: str, duration: str):
             continue
         if not abs(length - seconds) <= _duration_tolerance(seconds):
             continue
-        credits = row.get("artists") or []
+        credits = list(row.get("artists") or [])
+        if row.get("artist"):
+            credits.append(row["artist"])
         credited = any(artist_key in _credit_keys(name) for name in credits if isinstance(name, str))
+        # A repost may list the uploader instead of the performer. Only accept
+        # an explicit artist prefix, an exact title and a near-identical length.
+        pair = re.split(r"\s+[-–—]\s+", track_title, maxsplit=1)
+        if len(pair) == 2 and artist_key in _credit_keys(pair[0]) and abs(length-seconds) <= 2:
+            credits.append(pair[0])
         if _matches_recording(artist_key, _recording_title(title),
                               [*credits, row.get("uploader")], track_title):
             matches.append((abs(length - seconds), not credited, track_id))

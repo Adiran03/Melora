@@ -17,6 +17,7 @@ AUDIO_HOSTS = {"sndcdn.com", "soundcloud.com"}
 
 # Keep stalled or cancelled searches away from the player and the other catalogues.
 _catalog_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="soundcloud-catalog")
+_match_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="soundcloud-match")
 _stream_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="soundcloud-stream")
 _state_lock = RLock()
 _downloaders = local()
@@ -147,7 +148,8 @@ def _run(pool, key, function, timeout, *, cache=False):
             del _catalog_cache[key]
         job = _inflight.get(key)
         if job is None:
-            if sum(item[0] is pool for item in _inflight) >= 2:
+            limit = 5 if pool in (_match_pool, _stream_pool) else 2
+            if sum(item[0] is pool for item in _inflight) >= limit:
                 return None
             try:
                 job = pool.submit(function)
@@ -177,7 +179,7 @@ def _metadata_rows(data, limit, offset=0):
     return result
 
 
-def search_tracks(query, limit=10):
+def search_tracks(query, limit=10, *, playback=False):
     query = query.strip()
     if not query:
         return []
@@ -189,7 +191,7 @@ def search_tracks(query, limit=10):
         target = f"scsearch{limit}:{query[:160]}"
     if target.startswith("https://") and target.count("/") == 3:
         target += "/tracks"
-    return _run(_catalog_pool, (target.casefold(), limit),
+    return _run(_match_pool if playback else _catalog_pool, (target.casefold(), limit),
                 lambda: _extract(target, "metadata", lambda data: _metadata_rows(data, limit)),
                 timeout=26, cache=True) or []
 

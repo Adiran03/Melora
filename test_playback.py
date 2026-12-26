@@ -65,6 +65,30 @@ class MiniPlayback(unittest.TestCase):
         self.assertEqual(response.content, self.data[:2])
         engine.open_url_stream.assert_not_called()
 
+    def test_native_playlist_scope(self):
+        manifest = main.Response('#EXTM3U\n#EXT-X-MAP:URI="/api/soundcloud/hls/part/init"\n'
+                                 '#EXTINF:4,\n/api/soundcloud/hls/part/first\n',
+                                 media_type="application/vnd.apple.mpegurl")
+        key = self.url.split("media=")[1]
+        self.mock("soundcloud_matches",return_value=["sc_track_123"])
+        url = "/api/radio.m3u8?artist=Band&title=Song&duration=3:00"
+        with patch.object(main.soundcloud_hls, "prepare", return_value=manifest):
+            self.assertEqual(self.client.get(url).status_code,401)
+            self.assertEqual(self.client.get("/api/likes?media="+key).status_code,401)
+            result = self.client.get(url+"&media="+key,headers={"Origin":"null"})
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(result.text.count("?media="+key),2)
+            self.assertNotIn(key, manifest.body.decode())
+            self.assertEqual(self.client.get(result.text.splitlines()[-1]).status_code,404)
+            self.assertEqual(self.client.get("/api/soundcloud/hls/part/first").status_code,401)
+
+    def test_explicit_repost_credit(self):
+        rows = [dict(id="123",title="Test Band - My Song",duration=180,uploader="Someone"),
+                dict(id="124",title="Test Band - My Song (Remix)",duration=180,uploader="Someone"),
+                dict(id="125",title="My Song",duration=180,uploader="Someone")]
+        with patch.object(engine.soundcloud, "search_tracks", return_value=rows):
+            self.assertEqual(engine.soundcloud_matches("Test Band","My Song","3:00"), ["sc_track_123"])
+
     def catalogs(self):
         self.mock("_deezer_rows", return_value=[])
         self.mock("_wave_artist_id", return_value=None)

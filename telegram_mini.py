@@ -148,7 +148,9 @@ async def guard(request, call_next, measured):
     if path.startswith("/api/") and path != "/api/health":
         origin = request.headers.get("origin")
         expected = ORIGIN or str(request.base_url).rstrip("/")
-        stream = request.method in ("GET","HEAD") and path=="/api/stream"
+        stream = request.method in ("GET","HEAD") and (
+            path == "/api/stream" or path in ("/api/soundcloud/hls/playlist", "/api/radio.m3u8")
+            or path.startswith("/api/soundcloud/hls/part/"))
         if origin and origin != expected and not (stream and origin=="null"):
             return JSONResponse({}, status_code=403)
         if path != "/api/telegram/session":
@@ -158,6 +160,8 @@ async def guard(request, call_next, measured):
             entry = sessions.get(sid)
             if not entry or entry["expires"] < time.time():
                 return JSONResponse({"detail":"Открой Melora заново в Telegram."}, status_code=401)
+            if stream and request.query_params.get("media") == entry["audio"]:
+                request.state.audio_key = entry["audio"]
             profile = entry["profile"]
             if request.headers.get("x-melora-profile", profile) != profile:
                 return JSONResponse({}, status_code=403)

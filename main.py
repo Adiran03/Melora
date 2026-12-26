@@ -256,6 +256,16 @@ def api_match_soundcloud(artist: str = "", title: str = "", duration: str = ""):
     return {"id": matches[0] if matches else "", "alternatives": matches[1:]}
 
 
+@app.get("/api/radio.m3u8")
+def native_recording(request: Request, artist: str, title: str, duration: str):
+    # Give WebKit one stable, authenticated URL during the original play gesture.
+    for alt in engine.soundcloud_matches(artist[:200], title[:250], duration[:15])[:2]:
+        playlist = soundcloud_hls.prepare(alt[9:], playback=True)
+        if playlist is not None:
+            return soundcloud_hls.for_player(playlist, request)
+    raise HTTPException(404, "Совпадающий поток недоступен")
+
+
 @app.get("/api/artist/discography")
 def api_discography(browse_id: str = "", name: str = "", offset: int = Query(0, ge=0),
                     source: Literal["", "apple", "deezer"] = ""):
@@ -587,7 +597,7 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
 
 
 # A small separate budget prevents stale background work starving play/seek.
-_probe_slots = threading.BoundedSemaphore(4)
+_probe_slots = threading.BoundedSemaphore(2)
 _sc_wave_slot = threading.BoundedSemaphore(1)
 
 
@@ -721,43 +731,19 @@ def check_catalog():
         db.init_db()
         for i, (artist, title, duration) in enumerate((
                 ("Валентин Стрыкало", "Кладбище самолётов", "5:54"),
+                ("Хаски", "Отопление", "4:31"),
                 ("Men I Trust", "Numb", "3:39"))):
             vid = f"q:{artist} - {title}"
-            req = Request({"type":"http","method":"GET","headers":[(b"range", b"bytes=0-1")]})
+            req = Request({"type":"http","method":"GET","headers":[]})
+            req.state.audio_key = "probe"
             try:
-                response = _proxy_audio_stream(vid, artist, title, req, duration)
-                async def read_probe():
-                    if isinstance(response, StreamingResponse):
-                        return sum([len(chunk) async for chunk in response.body_iterator])
-                    return len(response.body)
-                log.info("Mini playback probe%d=%d bytes=%d", i, response.status_code, anyio.run(read_probe))
+                result = native_recording(req, artist, title, duration)
+                refs = re.findall(rb"/api/soundcloud/hls/part/([A-Za-z0-9_-]+)\?media=probe", result.body)
+                if refs:
+                    segment = soundcloud_hls.part(refs[1 if len(refs)>1 and b"#EXT-X-MAP" in result.body else 0].decode(), req)
+                    log.info("Mini playback native%d=%d bytes=%d parts=%d",i,segment.status_code,len(segment.body),len(refs))
             except HTTPException as error:
-                log.info("Mini playback probe%d=%d", i, error.status_code)
-                query = f"{artist} {title}"
-                for provider in [engine._hitmotop_search, engine._muzofond_search, engine._audius_search_tracks]:
-                    songs = provider(query, set())
-                    matches = [s for s in songs if engine._matches_recording(engine._artist_key(artist),
-                            engine._recording_title(title), [s["artist"]], s["title"])]
-                    status = 0
-                    if matches:
-                        try:
-                            with engine.open_url_stream(matches[0]["_url"], {"Range":"bytes=0-"}, timeout=4) as res:
-                                status = res.status
-                        except OSError as exc:
-                            status = getattr(exc,"code", -1)
-                    log.info("Mini playback %s=%d matched=%d length=%s response=%s",provider.__name__,
-                             len(songs), len(matches), matches[0]["duration"] if matches else "-",status)
-                fallback = _prepare_audio(TrackModel(video_id=vid,artist=artist,title=title,duration=duration))
-                log.info("Mini playback fallback%d=%s", i, fallback.get("via"))
-        for endpoint in [domain+"/search?q=men%20i%20trust%20numb" for domain in engine.HITMO_DOMAINS] + [
-                "https://muzofond.fm/music/men%20i%20trust%20numb"]:
-            try:
-                with engine.open_url_stream(endpoint, timeout=4) as res:
-                    body = res.read(600000).decode("utf-8", errors="ignore")
-                    log.info("Mini playback %s status=%d length=%d meta=%d item=%d",
-                             urlsplit(endpoint).hostname,res.status,len(body),body.count("data-musmeta"),body.count("data-url="))
-            except OSError as exc:
-                log.info("Mini playback %s status=%s",urlsplit(endpoint).hostname,getattr(exc,"code", type(exc).__name__))
+                log.info("Mini playback native%d=%d", i, error.status_code)
         mood_tracks = engine.mood_mix("Для работы без слов",set())["tracks"]
         log.info("Mini playback focus=%d", len(mood_tracks))
         radio = engine.get_personalized_recommendations([], set(), recent_artists=[artist],
