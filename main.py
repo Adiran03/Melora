@@ -81,7 +81,9 @@ async def access(request: Request, call_next):
     response = await tg.guard(request, call_next, _measured)
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = ("public, max-age=86400"
+        if request.url.path.startswith("/static/") and request.url.path.endswith((".bin",".min.js",".png",".ico"))
+        else "no-store")
     return response
 
 

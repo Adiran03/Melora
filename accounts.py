@@ -1,16 +1,8 @@
 from collections import deque
-import hashlib
-import json
 from fastapi import Header, Response
 from pydantic import BaseModel, Field
-import os
-import re
-import secrets
 import threading
 import time
-import urllib.error
-import urllib.request
-from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException
 import database as db
 import telegram_mini as tg

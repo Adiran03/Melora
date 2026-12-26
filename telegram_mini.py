@@ -15,7 +15,7 @@ import zlib
 from collections import deque
 from contextvars import ContextVar
 from pathlib import Path
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -238,4 +238,3 @@ async def update(request: Request):
         except Exception:
             raise HTTPException(503) from None
     return {"ok": True}
-

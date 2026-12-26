@@ -101,6 +101,12 @@
     info.textContent = "Melora для Telegram · Тестовая версия. Библиотека сохраняется на этом устройстве отдельно от приложения для Windows.";
     el("account-management").before(info);
     const nav = document.querySelector(".top-pills");
+    el("drawer-exit-search-btn").setAttribute("aria-label","Выйти из поиска");
+    el("search-input").setAttribute("enterkeyhint","search");
+    el("search-input").placeholder = "Поиск музыки";
+    el("search-input").addEventListener("keydown", event=>{
+        if (event.key === "Enter" && matchMedia("(max-width:850px)").matches) event.currentTarget.blur();
+    });
     const more = document.createElement("button");
     more.className = "pill-btn mini-more";
     more.innerHTML = '<svg class="ico" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span>Ещё</span>';
@@ -118,4 +124,3 @@
         if (button.id==="nav-search") el("search-input").focus();
     });
 })();
-

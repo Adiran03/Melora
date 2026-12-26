@@ -5,6 +5,7 @@ import json
 import os
 import time
 import unittest
+from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 
 os.environ["MELORA_MINI_TOKEN"] = "123456:test-only"
@@ -25,6 +26,19 @@ def signed(uid, age=0):
 
 
 class Integration(unittest.TestCase):
+    def test_start_button(self):
+        client = AsyncMock()
+        with TestClient(app) as c, patch.object(tg, "bot", client), patch.object(tg, "ORIGIN", "https://example.org"):
+            message = {"message": {"chat": {"id": 123, "type": "private"}, "text":"/start mini"}}
+            headers = {"X-Telegram-Bot-Api-Secret-Token":tg.SECRET}
+            self.assertEqual(c.post(tg.WEBHOOK, headers=headers, json=message).status_code,200)
+            client.send_message.assert_awaited_once()
+            markup = client.send_message.call_args.kwargs["reply_markup"]
+            self.assertEqual(markup.inline_keyboard[0][0].web_app.url, "https://example.org/")
+            message["message"]["chat"]["type"] = "group"
+            c.post(tg.WEBHOOK, headers=headers, json=message)
+            client.send_message.assert_awaited_once()
+
     def test_isolation(self):
         with TestClient(app) as c:
             def login(uid, copy=""):
@@ -54,4 +68,3 @@ class Integration(unittest.TestCase):
             a = login(11,backup)
             self.assertEqual(c.get("/api/likes",headers=a).json()["tracks"][0]["title"],"Test")
             self.assertEqual(c.get("/api/playlists",headers=a).json()["playlists"][0]["name"],"Test")
-

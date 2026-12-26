@@ -37,9 +37,15 @@ body {height:100dvh}
  .hero-seek {padding:0 4px}
  .rail {width:min(100%,480px);position:static;padding:12px;border-radius:24px;min-height:0;margin:0 auto}
  .drawer-panel {inset:calc(var(--header-height) + 2px) 8px calc(var(--nav-h) + var(--dock-height) + 8px);padding:12px 9px;border-radius:20px}
- .drawer-head {gap:8px;padding:0 3px 8px;flex-wrap:wrap}
- .drawer-title-wrap {gap:8px;flex-wrap:wrap;min-width:0;max-width:100%}
- #drawer-title {font-size:18px;overflow-wrap:anywhere;white-space:normal}
+ .drawer-head {gap:8px;padding:0 3px 6px;flex-wrap:nowrap;position:relative;margin-bottom:12px}
+ .drawer-title-wrap {gap:7px;flex-wrap:wrap;min-width:0;max-width:100%;flex:1}
+ #drawer-title {font-size:18px;overflow-wrap:anywhere;white-space:nowrap;max-width:100%;text-overflow:ellipsis}
+ .drawer-title-wrap:has(#library-shuffle:not(.hidden)) #drawer-title {width:100%;line-height:34px}
+ .drawer-right-controls {align-self:flex-start;gap:6px;flex-wrap:nowrap}
+ #drawer-exit-search-btn {font-size:0;padding:0;width:34px;height:34px;border-radius:50%}
+ #drawer-exit-search-btn::before {content:"×";font-size:20px}
+ #likes-play-all,#library-shuffle {padding:8px 10px;font-size:12px}
+ .hud-toast {top:auto;bottom:calc(var(--nav-h) + var(--dock-height) + 10px)}
  .bottom-dock {bottom:var(--nav-h);left:8px;right:8px;padding:6px;grid-template-columns:42px minmax(0,1fr);gap:8px}
  .bottom-dock .vol-row {display:none!important}
  .dock-progress-zone,.dock-center-stack,.dock-now-meta {min-width:0;gap:4px}
@@ -55,4 +61,3 @@ body {height:100dvh}
  .welcome-panel {width:min(92vw,400px);padding:24px}
 }
 @media(max-width:365px) { .top-pills .pill-btn{font-size:9px} .top-right-slot #fade-toggle {display:none} }
-
