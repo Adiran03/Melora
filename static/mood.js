@@ -50,7 +50,7 @@
             async pageRequest(excluded, recent, signal, size = RADIO_LIMIT) {
                 const data = await requestJson("/api/mood", {
                     method:"POST", headers:{"Content-Type":"application/json","X-Melora-Profile":profile},
-                    signal:AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+                    signal:AbortSignal.any([signal, AbortSignal.timeout(16000)]),
                     body:JSON.stringify({prompt, page, size, exclude:[...excluded].slice(-2000),
                         recent_artists:recent.slice(-60)})
                 });
@@ -97,6 +97,7 @@
         event.preventDefault();
         const prompt = input.value.trim();
         if (!prompt || currentMode !== "mood") return;
+        input.blur();
         const view = viewRequestId, profile = document.body.dataset.profile;
         pending?.abort();
         const request = pending = new AbortController();

@@ -1,5 +1,23 @@
 (() => {
     const tg = window.Telegram?.WebApp;
+    // Older iOS Telegram webviews lack AbortSignal.any.
+    AbortSignal.timeout ??= ms => {
+        const c = new AbortController();
+        setTimeout(() => c.abort(new DOMException("Timeout", "TimeoutError")), ms);
+        return c.signal;
+    };
+    AbortSignal.any ??= signals => {
+        const c = new AbortController();
+        const stop = ({target}) => {
+            for (const s of signals) s.removeEventListener("abort", stop);
+            c.abort(target.reason);
+        };
+        for (const s of signals) {
+            if (s.aborted) { stop({target:s}); break; }
+            s.addEventListener("abort", stop, {once:true});
+        }
+        return c.signal;
+    };
     const original = window.fetch.bind(window);
     const el = id => document.getElementById(id);
     const status = el("welcome-status");
@@ -102,6 +120,28 @@
     info.textContent = "Melora для Telegram · Тестовая версия. Копия библиотеки сохраняется на устройстве.";
     el("account-management").before(info);
     const nav = document.querySelector(".top-pills");
+    const viewport = window.visualViewport;
+    const mobile = matchMedia("(max-width:850px)");
+    const viewHeight = () => Math.min(innerHeight, viewport?.height || innerHeight, tg?.viewportHeight || innerHeight);
+    let fullHeight = viewHeight(), shrunk = false;
+    function adjustKeyboard() {
+        const editing = mobile.matches && document.activeElement?.matches(
+            'input:not([type]),input[type=text],input[type=search],textarea,[contenteditable=true]');
+        const height = viewHeight();
+        if (!editing) {
+            shrunk = false;
+            fullHeight = height;
+        } else if (fullHeight - height > 100) shrunk = true;
+        const open = Boolean(editing && (!shrunk || fullHeight - height > 80));
+        document.body.classList.toggle("keyboard-open", open);
+        document.body.style.setProperty("--keyboard-inset", Math.max(0, innerHeight-height-(viewport?.offsetTop || 0))+"px");
+        if (open) nav.classList.remove("expanded");
+    }
+    document.addEventListener("focusin", adjustKeyboard);
+    document.addEventListener("focusout", () => requestAnimationFrame(adjustKeyboard));
+    window.addEventListener("resize", adjustKeyboard);
+    viewport?.addEventListener("resize", adjustKeyboard);
+    tg?.onEvent?.("viewportChanged", adjustKeyboard);
     el("drawer-exit-search-btn").setAttribute("aria-label","Выйти из поиска");
     el("search-input").setAttribute("enterkeyhint","search");
     el("search-input").placeholder = "Поиск музыки";

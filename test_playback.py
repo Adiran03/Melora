@@ -1,0 +1,101 @@
+"""Offline checks for authenticated Telegram media requests and thin catalogs."""
+import io
+import unittest
+from unittest.mock import patch
+
+from test_telegram import TestClient, app, signed
+import main
+import music_engine as engine
+
+
+class MiniPlayback(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        session = self.client.post("/api/telegram/session", json={"initData": signed(675)}).json()
+        self.headers = {"X-Melora-Session": session["session"]}
+        self.url = "/api/stream?id=q:test&media=" + session["audio"]
+        self.data = b"ID3" + bytes(range(256)) * 100
+        self.source = "https://example.test/test.mp3"
+        self.mock("get_candidate_stream_urls", return_value=[self.source])
+        self.mock("remember_stream")
+        self.mock("forget_stream")
+        self.mock("open_url_stream", side_effect=self.origin)
+        self.status = 200
+        self.addCleanup(main._heads.clear)
+
+    def mock(self, name, **options):
+        p = patch.object(engine, name, **options)
+        self.addCleanup(p.stop)
+        return p.start()
+
+    def origin(self, url, extra_headers, timeout):
+        data = self.data
+        start = 0
+        if self.status == 206:
+            start = int(extra_headers["Range"].split("=")[1].split("-")[0])
+        remote = io.BytesIO(data[start:])
+        remote.status = self.status
+        remote.headers = {"Content-Type":"audio/mpeg", "Content-Length":str(len(data)-start)}
+        if self.status == 206:
+            remote.headers["Content-Range"] = f"bytes {start}-{len(data)-1}/{len(data)}"
+        remote.geturl = lambda: url
+        return remote
+
+    def test_mobile_probe_and_seek(self):
+        for self.status in (200, 206):
+            for interval, start, end in [("0-1",0,2),("3-9270",3,9271),("8192-",8192,len(self.data))]:
+                response = self.client.get(self.url, headers={"Range":"bytes="+interval, "Origin":"null"})
+                self.assertEqual(response.status_code, 206)
+                self.assertEqual(response.content, self.data[start:end])
+                self.assertEqual(response.headers["content-range"], f"bytes {start}-{end-1}/{len(self.data)}")
+                self.assertEqual(int(response.headers["content-length"]), end-start)
+
+    def test_full_and_suffix(self):
+        self.assertEqual(self.client.head(self.url).headers["content-length"], str(len(self.data)))
+        self.assertEqual(self.client.get(self.url, headers={"Range":"bytes=-5"}).content, self.data[-5:])
+        self.assertEqual(self.client.get("/api/stream?id=q:test",headers=self.headers).content, self.data)
+        self.assertEqual(self.client.get(self.url,headers={"Range":"bytes=99999-"}).status_code,416)
+        self.assertEqual(self.client.get("/api/stream?id=q:test",headers={"Origin":"null"}).status_code,401)
+        self.assertEqual(self.client.get(self.url,headers={"Origin":"https://other.invalid"}).status_code,403)
+
+    def test_warm_head(self):
+        main._heads[self.source] = (float("inf"), self.data[:8192], len(self.data), "audio/mpeg", "etag")
+        response = self.client.get(self.url,headers={"Range":"bytes=0-1"})
+        self.assertEqual(response.content, self.data[:2])
+        engine.open_url_stream.assert_not_called()
+
+    def catalogs(self):
+        self.mock("_deezer_rows", return_value=[])
+        self.mock("_wave_artist_id", return_value=None)
+        self.mock("_similar_recordings", return_value=[])
+        self.mock("_mood_playlist", return_value=[])
+        p = patch.object(engine.soundcloud,"search_tracks",return_value=[])
+        self.addCleanup(p.stop)
+        p.start()
+        self.mock("_apple_songs",side_effect=lambda name: [
+            dict(wrapperType="track", trackName=title, artistName=name, trackTimeMillis=200000)
+            for title in ("Numb","Show Me How","Sugar")])
+
+    def test_mood_no_playlist_catalog(self):
+        self.catalogs()
+        for prompt in ("Для работы без слов", "Веселое"):
+            response = self.client.post("/api/mood", json={"prompt":prompt},headers=self.headers)
+            self.assertEqual(response.status_code,200)
+            tracks = response.json()["tracks"]
+            self.assertTrue(tracks)
+            self.assertLessEqual(len(tracks),10)
+            self.assertEqual(len({t["wave_key"] for t in tracks}),len(tracks))
+
+    def test_track_radio(self):
+        self.catalogs()
+        for name in ("Men I Trust", "Unknown Band"):
+            seed = {"artist":name, "title":"Numb", "video_id":f"q:{name} - Numb"}
+            result = self.client.post("/api/recommendations",headers=self.headers,
+                json={"seed":seed,"recent_artists":[name],"size":9})
+            self.assertEqual(result.status_code,200)
+            tracks = result.json()["tracks"]
+            self.assertTrue(tracks)
+            self.assertTrue(all(t["video_id"] != seed["video_id"] for t in tracks))
+            if name == "Men I Trust":
+                self.assertTrue(any(t["artist"] != name for t in tracks))

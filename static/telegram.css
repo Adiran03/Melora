@@ -61,3 +61,7 @@ body {height:100dvh}
  .welcome-panel {width:min(92vw,400px);padding:24px}
 }
 @media(max-width:365px) { .top-pills .pill-btn{font-size:9px} .top-right-slot #fade-toggle {display:none} }
+#ambient-art {filter:blur(22px) saturate(.72);image-rendering:auto}
+body.keyboard-open .top-pills,body.keyboard-open .bottom-dock {display:none!important}
+body.keyboard-open #drawer-panel {bottom:calc(6px + var(--keyboard-inset,0px));scroll-padding-bottom:12px}
+body.keyboard-open .center-stage {visibility:hidden}

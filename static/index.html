@@ -13,7 +13,7 @@
         } catch {}
     </script>
     <link rel="stylesheet" href="/static/style.css?v=84">
-    <link rel="stylesheet" href="/static/telegram.css">
+    <link rel="stylesheet" href="/static/telegram.css?v=5">
     <link rel="stylesheet" href="/static/library.css">
 </head>
 <body data-session="checking">
@@ -30,7 +30,7 @@
             <div id="welcome-status" class="account-message" role="status"></div>
         </div>
     </main>
-    <canvas id="ambient-art" width="112" height="112" aria-hidden="true"></canvas><header class="top-nav">
+    <canvas id="ambient-art" width="512" height="512" aria-hidden="true"></canvas><header class="top-nav">
         <button type="button" class="brand" id="brand-wave-btn" title="К плееру">
             <img class="brand-mark" src="/static/melora-mark.png" alt="" width="27" height="27">
             Melora
@@ -401,12 +401,12 @@
         <button class="profile-action" id="open-release">К релизу</button>
         <button class="profile-icon" aria-label="Скрыть" id="dismiss-release">×</button>
     </aside>
-    <audio id="audio-player" preload="none"></audio>
-    <script src="/static/telegram.js"></script>
+    <audio id="audio-player" preload="none" playsinline></audio>
+    <script src="/static/telegram.js?v=5"></script>
     <script src="/static/vendor/hls.light.min.js"></script>
-    <script src="/static/app.js?v=89"></script>
+    <script src="/static/app.js?v=90"></script>
     <script src="/static/sonic.js?v=2"></script>
-    <script src="/static/mood.js?v=4"></script>
+    <script src="/static/mood.js?v=5"></script>
     <script src="/static/library.js"></script>
     <script src="/static/accounts.js?v=86"></script>
 </body>

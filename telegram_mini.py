@@ -148,11 +148,12 @@ async def guard(request, call_next, measured):
     if path.startswith("/api/") and path != "/api/health":
         origin = request.headers.get("origin")
         expected = ORIGIN or str(request.base_url).rstrip("/")
-        if origin and origin != expected:
+        stream = request.method in ("GET","HEAD") and path=="/api/stream"
+        if origin and origin != expected and not (stream and origin=="null"):
             return JSONResponse({}, status_code=403)
         if path != "/api/telegram/session":
             sid = request.headers.get("x-melora-session")
-            if request.method == "GET" and path == "/api/stream" and not sid:
+            if stream and not sid:
                 sid = media.get(request.query_params.get("media"))
             entry = sessions.get(sid)
             if not entry or entry["expires"] < time.time():

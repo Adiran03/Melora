@@ -175,6 +175,9 @@ ARTIST_ALIASES = {
 }
 
 SIMILAR_ARTISTS_GRAPH = {
+    "валентин стрыкало": ["Нервы", "Папин Олимпос", "Пошлая Молли", "Дайте танк (!)", "Перемотка", "Сметана Band"],
+    "хаски": ["ATL", "ЛСП", "Скриптонит", "Кровосток", "Oxxxymiron", "масло черного тмина"],
+    "men i trust": ["The Marías", "Crumb", "Beach House", "TOPS", "Clairo", "Mild High Club"],
     "aarne": ["Big Baby Tape", "BUSHIDO ZHO", "OG Buda", "Toxi$", "FRIENDLY THUG 52 NGG", "kizaru", "Платина", "FEDUK"],
     "земфира": ["Би-2", "Сплин", "Мумий Тролль", "Диана Арбенина", "Кино", "Ночные Снайперы", "Агата Кристи", "Три дня дождя"],
     "morgenshtern": ["SLAVA MARLOW", "Элджей", "Big Baby Tape", "kizaru", "OG Buda", "Тимати", "Скриптонит", "Платина"],
@@ -1676,7 +1679,7 @@ def _wave_profile(favorites, listened, *, first_page=True, profile=None):
 
 RADIO_LIMIT = 10
 
-def _mix_wave_tracks(familiar, discovery, recent_artists, weights=None, liked=None, discovery_target=2/3, *, size=RADIO_LIMIT):
+def _mix_wave_tracks(familiar, discovery, recent_artists, weights=None, liked=None, discovery_target=2/3, *, size=RADIO_LIMIT, flexible=False):
     liked = {k: list(v) for k, v in (liked or {}).items()}
     weights = weights or {}
     exposure = Counter()
@@ -1706,6 +1709,13 @@ def _mix_wave_tracks(familiar, discovery, recent_artists, weights=None, liked=No
         eligible = [artist for artist in pools
                     if page_plays[artist] < artist_limit
                     and len(tracks) - last_seen.get(artist, -100) >= 5]
+        if flexible and not eligible:
+            # Relax spacing only for a thin thematic page. Never repeat a recording.
+            remaining = [a for a in pools if page_plays[a] < artist_limit]
+            if remaining:
+                oldest = min(last_seen.get(a, -100) for a in remaining)
+                if oldest < len(tracks)-1 or not tracks:
+                    eligible = [a for a in remaining if last_seen.get(a, -100) == oldest]
         choices = [artist for artist in liked
                    if page_plays[artist] < artist_limit
                    and len(tracks) - last_seen.get(artist, -100) >= 5]
@@ -1981,7 +1991,7 @@ def get_personalized_recommendations(
     recent_artists = [*reversed(list(played_artists.values())[:40]), *(recent_artists or [])]
     recent_counts = Counter(_artist_key(name) for name in recent_artists)
     blocked_sigs = dis["sigs"] | model.skips
-    excluded_sigs = liked_sigs | blocked_sigs
+    excluded_sigs = blocked_sigs if anchor else liked_sigs | blocked_sigs
     # Keep the saved recording ID, even when the catalogue has another version.
     liked_pool = defaultdict(list)
     if mode != "discover":
@@ -2016,6 +2026,18 @@ def get_personalized_recommendations(
     supporters = defaultdict(dict)
     # Pipeline the second lookup as soon as each artist resolves.
     jobs = specific
+    if anchor:
+        seed_key = selected[0]
+        seed_name = names[seed_key]
+        neighbors = SIMILAR_ARTISTS_GRAPH.get(seed_name.casefold(), [])
+        if not neighbors:
+            neighbors = [a for a, group in SIMILAR_ARTISTS_GRAPH.items()
+                         if any(_artist_key(n) == seed_key for n in group)]
+        if neighbors:
+            offset = (page * 4) % len(neighbors)
+            for other in (neighbors[offset:] + neighbors[:offset])[:5]:
+                jobs[_api_executor.submit(_apple_songs, other)] = (_artist_key(other), "peer")
+        jobs[_api_executor.submit(soundcloud.search_tracks, seed_name, limit=14)] = (seed_key, "sc")
     artist_ids = {}
     def top_songs(aid, limit, depth):
         params = {"limit": limit}
@@ -2030,6 +2052,8 @@ def get_personalized_recommendations(
             artist_ids[key] = artist_id
             jobs[_wave_executor.submit(_deezer_rows, f"artist/{artist_id}/related", limit=24)] = (key, "related")
             jobs[_wave_executor.submit(top_songs, artist_id, 42, expansion)] = (key, "top")
+            if anchor:
+                jobs[_wave_executor.submit(_deezer_rows, f"artist/{artist_id}/radio", limit=40)] = (key, "radio")
     for key in selected:
         if key not in artist_ids:
             jobs[_wave_executor.submit(_apple_songs, names[key])] = (key, "apple")
@@ -2109,6 +2133,20 @@ def get_personalized_recommendations(
                 supporters[artist_id][key] = max(supporters[artist_id].get(key, 0.), .83 - position * .022)
             continue
         for row in rows:
+            if source == "radio":
+                collect(_format_deezer_track(row, liked_sigs, dis), {key: .85}, source="related")
+                continue
+            if source == "peer":
+                track = _format_itunes_catalog_item(row, liked_sigs, dis, True)
+                if track and _artist_key(track["artist"]) == key:
+                    collect(track, {seed_key: .72}, source="related")
+                continue
+            if source == "sc":
+                track = _soundcloud_track(row, liked_sigs, dis)
+                if (track and _artist_key(track["artist"]) == key
+                        and 60 <= _parse_duration_sec(track["duration"]) <= 540):
+                    collect(track, {key: .9})
+                continue
             if source == "apple":
                 track = _format_itunes_catalog_item(row, liked_sigs, dis, True)
                 if not track or _artist_key(track["artist"]) != key:
@@ -2222,12 +2260,12 @@ def get_personalized_recommendations(
             tracks.extend(tail)
     else:
         tracks = _mix_wave_tracks(fresh_pool(familiar), fresh_pool(discovery), recent_artists,
-                                  weights, liked_pool, model.discovery_target, size=size)
+                                  weights, liked_pool, model.discovery_target, size=size, flexible=bool(anchor))
         # A short fresh page is extended by the player. Only retry with older
         # recordings when fresh choices run out, never replace an entire page.
         if not tracks and recent_keys:
             tracks = _mix_wave_tracks(familiar, discovery, recent_artists, weights,
-                                      liked_pool, model.discovery_target, size=size)
+                                      liked_pool, model.discovery_target, size=size, flexible=bool(anchor))
     for track in tracks:
         track["wave_reason"] = _wave_reason(track, origins.get(track["wave_key"]), taste, profile,
                                             names, matches, anchor, mode)
@@ -2691,8 +2729,19 @@ def mood_mix(prompt, exclude, page=0, recent_artists=None, *, size=RADIO_LIMIT):
             terms.insert(2, combo+" music")
         if not lang and languages.get("cyrillic", 0) > 0 and not (instrumental or era or bass or tempo):
             terms.insert(1, local_terms[0])
-    jobs = {_mood_pool.submit(_mood_playlist, t, page): i
+    jobs = {_mood_pool.submit(_mood_playlist, t, page): ("playlist", i)
             for i,t in enumerate(dict.fromkeys(t.strip() for t in terms if t.strip()))}
+    # Keep independent sources running in parallel in case playlist search is down.
+    alternates = list(dict.fromkeys(terms))[:2]
+    if instrumental and kind in ("piano", "instrumental"):
+        alternates = ["peaceful piano", "instrumental piano", "Ludovico Einaudi", "Yiruma"]
+    elif lang == "ru" and kind == "rap":
+        alternates = ["русский рэп", "Скриптонит", "Big Baby Tape", "OG Buda"]
+    elif not lang and not kind and term == "feel good":
+        alternates = ["feel good pop", "happy hits", "Dua Lipa", "Bruno Mars"]
+    for i, query in enumerate(alternates):
+        jobs[_api_executor.submit(_apple_songs, query)] = ("apple", i)
+    jobs[_api_executor.submit(soundcloud.search_tracks, terms[0], limit=20)] = ("sc", 0)
     profile = db.sonic_library()
     sound = {t["video_id"]:f for t,f in profile}
     sonic = SonicProfile(taste, profile)
@@ -2747,15 +2796,19 @@ def mood_mix(prompt, exclude, page=0, recent_artists=None, *, size=RADIO_LIMIT):
                 reasons.append(f"Темп трека — {round(f['bpm'])} ударов в минуту.")
             reasons.extend(_rank_reasons({"artist":round(vote,1), "sound":round(sound_points,1), "direct_sound":bool(f)}))
             pool[key] = (score, {**t, "liked":sig in liked, "wave_key":key, "wave_reason":"\n".join(reasons)[:1950]})
-    for order, rows in _catalog_jobs(jobs,6.2):
-        songs = [track for row in rows if (track := _format_deezer_track(row, liked, dis))]
+    for (provider, order), rows in _catalog_jobs(jobs,6.2):
+        formatter = {"playlist":_format_deezer_track, "apple":_format_itunes_catalog_item,
+                     "sc":_soundcloud_track}[provider]
+        songs = [track for row in rows if (track := formatter(row, liked, dis))
+                 and 45 <= _parse_duration_sec(track["duration"]) <= 720]
         # A collection with several familiar artists also helps rank its unknown artists.
         # Count each artist once so a single album cannot dominate.
         artists = {_artist_key(track["artist"]) for track in songs}
         overlap = sum(min(1., max(sum(affinity.affinity(a)), related[a]) / 24) for a in artists)
         context = min(13., 3.5 * overlap)
         for track in songs:
-            consider(track, 32 - 6 * order + context + min(8, track.get("catalog_rank", 0) / 110000))
+            base = 32 if provider == "playlist" else 23
+            consider(track, base - 4 * order + context + min(8, track.get("catalog_rank", 0) / 110000))
     # Add known matches only when measured features support the requested genre.
     for t,f in profile:
         if era or (kind and not indices and kind not in ("bass","instrumental")):
@@ -2782,7 +2835,7 @@ def mood_mix(prompt, exclude, page=0, recent_artists=None, *, size=RADIO_LIMIT):
     for choices in favorites.values():
         choices.sort(key=lambda row: row[:2])
     tracks = _mix_wave_tracks(familiar, discovery, recent_artists or [],
-                              {} if lang else languages, favorites, model.discovery_target, size=size)
+                              {} if lang else languages, favorites, model.discovery_target, size=size, flexible=True)
     if not tracks and not recent_artists and favorites:
         tracks = [max(pool.values(), key=lambda row: row[0])[1]]
     display_genre = {"rap":"Рэп","rock":"Рок","indie":"Инди","piano":"Фортепиано","electronic":"Электроника",

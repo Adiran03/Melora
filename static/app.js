@@ -239,7 +239,8 @@ function paintAmbient(image) {
     if (!ctx) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (!image.naturalWidth) return;
-    ctx.filter = "blur(1.7px) saturate(.48)";
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
     ctx.drawImage(image, -5, -5, canvas.width + 10, canvas.height + 10);
 }
 
@@ -630,7 +631,7 @@ function guardPlayback() {
         const upcoming = currentIndex + 1;
         const next = upcoming < queue.length ? upcoming :
             (!isRadio() && !shuffleSession && queue.length > 1 ? 0 : -1);
-        const fast = (autoAdvance || isRadio()) && !playbackRecorded && next >= 0
+        const fast = !playbackLookup && (autoAdvance || isRadio()) && !playbackRecorded && next >= 0
             && readyAudio(queue[nextPlayable(next)])?.id;
         if (Date.now() - started >= (fast ? 8500 : 28000)) return failPlayback();
         recoveryDeadline = setTimeout(check, 500);
@@ -666,6 +667,26 @@ function failPlayback() {
     }
 }
 
+let localStream = "", triedFile = false;
+function releaseLocalStream() {
+    if (localStream) URL.revokeObjectURL(localStream);
+    localStream = "";
+}
+async function fetchAudioFile(track, signal) {
+    // Native media requests in a webview can fail before the first byte range.
+    // Fetch once with the authenticated client, only for bounded audio files.
+    const response = await fetch(buildStreamUrl(track), {signal,cache:"no-store"});
+    const size = Number(response.headers.get("content-length"));
+    if (response.status !== 200 || !/^audio\//i.test(response.headers.get("content-type")) ||
+            !(size > 0 && size <= 16*1024*1024)) {
+        response.body?.cancel().catch(()=>{});
+        throw Error("No complete audio file");
+    }
+    const blob = await response.blob();
+    if (blob.size !== size) throw Error("Incomplete audio file");
+    return {blob};
+}
+
 async function findAlternateAudio(track, position) {
     const lookup = new AbortController();
     playbackLookup = lookup;
@@ -673,6 +694,10 @@ async function findAlternateAudio(track, position) {
     setBuffering(true);
     guardPlayback();
     const attempts = [];
+    if (!triedFile && !playbackRecorded && audio.error?.code !== 3) {
+        triedFile = true;
+        attempts.push(fetchAudioFile(track, AbortSignal.any([lookup.signal, AbortSignal.timeout(14500)])));
+    }
     // A stream which started and then failed may have another matching CDN.
     if (!switchedDirectly && (playbackRecorded || audio.error?.code === 3)) {
         switchedDirectly = true;
@@ -698,6 +723,15 @@ async function findAlternateAudio(track, position) {
     lookup.abort();
     if (!playbackWanted) return;
     if (!result) return failPlayback();
+    if (result.blob) {
+        stopHls();
+        releaseLocalStream();
+        resumePosition = position;
+        localStream = URL.createObjectURL(result.blob);
+        audio.src = localStream;
+        playAudio();
+        return;
+    }
     if (!result.direct) {
         alternateStreamId = result.id;
         extraMatches = (result.alternatives || []).filter(valid).slice(0,1);
@@ -795,6 +829,7 @@ function stopHls() {
 }
 
 function startAudio(position = 0, changed = false) {
+    releaseLocalStream();
     smartTransition?.startAudio();
     cancelPlaybackTimer();
     stopHls();
@@ -847,6 +882,7 @@ function pauseAudio() {
 }
 
 audio.addEventListener("timeupdate", () => {
+    paintTransport();
     if (!audio.seeking && !audio.error && audio.currentTime > 0 && !audio.ended) {
         lastAudiblePosition = audio.currentTime;
     }
@@ -870,7 +906,12 @@ audio.addEventListener("ended", () => {
     if (playbackWanted && repeatOne && currentTrack && queue[currentIndex]) playAt(currentIndex);
     else if (playbackWanted) nextTrack(false, true);
 });
-audio.addEventListener("pause", updateAllPlayerUI);
+audio.addEventListener("play", paintTransport);
+audio.addEventListener("pause", () => {
+    if (audio.paused && playbackRecorded && !buffering && !audio.ended && !audio.error &&
+        !playbackLookup && !playbackRetryPending && offlinePosition === null && !waveAdvance) playbackWanted = false;
+    updateAllPlayerUI();
+});
 audio.addEventListener("error", () => {
     if (audio.error && audio.error.code !== 1) recoverPlayback();
 });
@@ -905,11 +946,27 @@ audio.addEventListener("playing", () => {
     }
 });
 
+function paintTransport() {
+    // MediaSource may be attached via srcObject or a <source> child on iOS.
+    const playing = Boolean(currentTrack && !audio.paused && !audio.ended);
+    const busy = Boolean(currentTrack && playbackWanted && buffering && !playing);
+    const state = playing ? "pause" : busy ? "loader" : "play";
+    for (const id of ["play-pause-btn", "dock-play-btn"]) {
+        const button = document.getElementById(id);
+        if (button.dataset.transport === state) continue;
+        button.dataset.transport = state;
+        button.classList.toggle("buffering", busy);
+        button.setAttribute("aria-label", playing || busy ? "Пауза" : "Воспроизвести");
+        button.setAttribute("aria-busy", String(busy));
+        button.innerHTML = SVG[state];
+    }
+    return playing;
+}
+
 function updateAllPlayerUI() {
+    const isPlaying = paintTransport();
     syncTrackWave();
     renderRail();
-    const centerPlayBtn = document.getElementById("play-pause-btn");
-    const dockPlayBtn = document.getElementById("dock-play-btn");
     const likeBtn = document.getElementById("like-btn");
     const dockLike = document.getElementById("dock-like-btn");
     const liked = Boolean(currentTrack?.liked);
@@ -921,7 +978,6 @@ function updateAllPlayerUI() {
     dockLike.setAttribute("aria-pressed", String(liked));
     likeBtn.setAttribute("aria-pressed", String(liked));
     const artistButton = document.getElementById("center-artist");
-    const isPlaying = !audio.paused && !!audio.src && !audio.ended;
     const spinning = Boolean(currentTrack && playbackWanted && isPlaying && !buffering);
     mainDeck.setPlaying(spinning);
     syncBeatLight(spinning);
@@ -929,12 +985,6 @@ function updateAllPlayerUI() {
     artistButton.disabled = !currentTrack;
 
     if (!currentTrack) {
-        for (const button of [centerPlayBtn, dockPlayBtn]) {
-            button.innerHTML = SVG.play;
-            button.classList.remove("buffering");
-            button.setAttribute("aria-busy", "false");
-            button.setAttribute("aria-label", "Воспроизвести");
-        }
         setPlayerCover(placeholderCover);
         likeBtn.classList.remove("liked");
         likeBtn.innerHTML = `${SVG.heart}<span>Нравится</span>`;
@@ -950,15 +1000,6 @@ function updateAllPlayerUI() {
         }
         return;
     }
-
-    const iconHtml = buffering ? SVG.loader : isPlaying ? SVG.pause : SVG.play;
-    for (const button of [centerPlayBtn, dockPlayBtn]) {
-        button.classList.toggle("buffering", buffering);
-        button.setAttribute("aria-label", playbackWanted ? "Пауза" : "Воспроизвести");
-        button.setAttribute("aria-busy", String(buffering));
-    }
-    if (centerPlayBtn) centerPlayBtn.innerHTML = iconHtml;
-    if (dockPlayBtn) dockPlayBtn.innerHTML = iconHtml;
 
     const title = document.getElementById("center-title");
     title.textContent = currentTrack.title;
@@ -1019,6 +1060,7 @@ function playAt(idx, afterUnavailable = false, position = 0, automatic = false) 
     autoAdvance = automatic || afterUnavailable;
     pausedRecovery = offlinePosition = null;
     switchedDirectly = false;
+    triedFile = false;
     extraMatches = [];
     lastAudiblePosition = position;
     alternateStreamId = "";
@@ -1065,7 +1107,7 @@ async function togglePlay() {
         startAudio(pos);
     } else if (isRadio() && (audio.ended || !currentTrack)) {
         await nextTrack();
-    } else if (!audio.getAttribute("src") || audio.error || audio.ended) {
+    } else if ((!audio.getAttribute("src") && !audio.currentSrc && !audio.srcObject && !hlsPlayer) || audio.error || audio.ended) {
         playAt(Math.max(currentIndex, 0));
     } else {
         playAudio();
@@ -1367,6 +1409,7 @@ async function fetchWaveTracks(existing, stillCurrent, mode = waveMode, seed = w
             }
             const spaced = spacedWaveTail(existing, tracks).slice(0, size);
             if (spaced.length) return { tracks: spaced, basis, learning: data.learning, taste: data.taste_summary };
+            if ((mode === "track" || mood) && tracks.length) return {tracks:tracks.slice(0,1), basis};
         }
         return { tracks: [], basis };
     } finally {
@@ -3076,11 +3119,10 @@ document.addEventListener("keydown", (e) => {
 });
 
 if ("mediaSession" in navigator) {
-    navigator.mediaSession.setActionHandler("play", () => handleGlobalMediaCommand("play"));
-    navigator.mediaSession.setActionHandler("pause", () => handleGlobalMediaCommand("pause"));
-    navigator.mediaSession.setActionHandler("previoustrack", () => handleGlobalMediaCommand("prev"));
-    navigator.mediaSession.setActionHandler("nexttrack", () => handleGlobalMediaCommand("next"));
-    navigator.mediaSession.setActionHandler("stop", () => handleGlobalMediaCommand("stop"));
+    for (const [action, command] of Object.entries({play:"play",pause:"pause",previoustrack:"prev",nexttrack:"next",stop:"stop"})) {
+        try { navigator.mediaSession.setActionHandler(action, () => handleGlobalMediaCommand(command)); }
+        catch { /* Optional action unsupported by this webview. */ }
+    }
 }
 
 function renderRail() {
@@ -3265,7 +3307,9 @@ on("track-wave", "click", async () => {
         repeatOne = false;
         document.getElementById("loop-one").setAttribute("aria-pressed", "false");
     }
-    showHud("Волна по музыке · " + title);
+    document.querySelector('[data-panel="upcoming"]')?.click();
+    document.getElementById("upcoming").scrollTop = 0;
+    showHud("Волна по треку · «" + title + "» · Подборка в «Далее»");
 });
 on("loop-one","click",event=>{
     repeatOne = !repeatOne;

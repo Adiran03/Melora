@@ -22,7 +22,7 @@ from pathlib import Path
 import anyio
 from starlette.background import BackgroundTask
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -400,7 +400,7 @@ async def _audio_chunks(upstream, prefix, url, first, length, size, validator=No
             try:
                 if upstream is None:
                     upstream = await anyio.to_thread.run_sync(_resume_audio, url, offset, end, size, validator)
-                chunk = await anyio.to_thread.run_sync(upstream.read1, 65536)
+                chunk = await anyio.to_thread.run_sync(upstream.read1, min(65536,end-offset+1) if end is not None else 65536)
                 if not chunk:
                     if end is None:
                         return
@@ -423,12 +423,33 @@ async def _audio_chunks(upstream, prefix, url, first, length, size, validator=No
             upstream.close()
 
 
-def _prepared_response(url):
+def _interval(requested, size):
+    if not requested:
+        return 0, size-1
+    start, stop = requested.groups()
+    first = int(start) if start else max(0, size-int(stop))
+    last = min(size-1,int(stop)) if start and stop else size-1
+    if not size or first>last:
+        raise HTTPException(416,headers={"Content-Range":f"bytes */{size}"})
+    return first,last
+
+
+def _range_headers(mime,first,last,size):
+    return {"Content-Type":mime,"Accept-Ranges":"bytes","Content-Length":str(last-first+1),
+            "Content-Range":f"bytes {first}-{last}/{size}", "Cache-Control":"private, no-store, no-transform"}
+
+
+def _prepared_response(url, requested):
     with _heads_lock:
-        item = _heads.pop(url, None)
+        item = _heads.get(url)
     if not item or item[0] <= time.monotonic():
         return None
     _, prefix, total, mime, validator = item
+    first,last=_interval(requested,total)
+    if last<len(prefix):
+        return Response(prefix[first:last+1],status_code=206,headers=_range_headers(mime,first,last,total))
+    if first or last!=total-1:
+        return None
     return StreamingResponse(
         _audio_chunks(None, prefix, url, 0, total, total, validator), status_code=206,
         headers={"Cache-Control": "no-store", "Content-Type": mime, "Accept-Ranges": "bytes",
@@ -442,7 +463,10 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
     requested = re.fullmatch(r"bytes=(\d{0,18})-(\d{0,18})", rng or "", re.ASCII)
     if rng and (not requested or not any(requested.groups())):
         raise HTTPException(status_code=416, detail="Неподдерживаемый диапазон")
-    extra = {"Range": rng} if rng else {}
+    # WebKit verifies the file with a tiny byte range before starting the player.
+    # Some origins reject two-byte requests but support a normal stream.
+    tiny = bool(requested and requested[1]=="0" and requested[2] and int(requested[2])<8192)
+    extra = {"Range": "bytes=0-" if tiny else rng} if rng else {}
     candidates = engine.get_candidate_stream_urls(video_id, artist, title, duration=duration, prefetch=probe)
     deadline = time.monotonic() + 5
     range_error = None
@@ -454,8 +478,8 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            if not probe and rng == "bytes=0-":
-                prepared = _prepared_response(cand_url)
+            if not probe and rng:
+                prepared = _prepared_response(cand_url,requested)
                 if prepared is not None:
                     return prepared
             tried.append(cand_url)
@@ -473,13 +497,7 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
                         continue
                     first, last = map(int, actual.groups()[:2])
                     total = int(actual[3]) if actual[3] != "*" else None
-                    if requested and requested[1] and first != int(requested[1]):
-                        continue
-                    if requested and requested[1] and requested[2]:
-                        end = int(requested[2])
-                        if last != (min(end, total - 1) if total else end):
-                            continue
-                elif status != 200 or (rng and rng != "bytes=0-"):
+                elif status != 200:
                     continue
                 if not content_type:
                     continue
@@ -490,8 +508,28 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
                     length = last-first+1
                 else:
                     total = length
+                if requested:
+                    if not total:
+                        if rng!="bytes=0-":
+                            continue
+                    else:
+                        start,end=_interval(requested,total)
+                        if first>start or (status==206 and last<end):
+                            continue
+                        # Support origins that ignore Range. Bound the work on seeks.
+                        skip=start-first
+                        if skip>16*1024*1024:
+                            continue
+                        while skip and time.monotonic()<deadline:
+                            block=response.read1(min(65536,skip))
+                            if not block:
+                                break
+                            skip-=len(block)
+                        if skip:
+                            continue
+                        status,first,length=206,start,end-start+1
                 # Reject empty sources before committing response headers.
-                prefix = response.read1(8192)
+                prefix = response.read1(min(8192,length or 8192))
                 if not prefix or (first == 0 and prefix.lstrip().lower().startswith((
                     b"<", b"{", b"#extm3u", b"access denied", b"forbidden", b"too many requests",
                     b"bad gateway", b"service unavailable", b"not found", b"error 4", b"error 5",
@@ -503,6 +541,10 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
                 for name in ("Content-Length", "Content-Range"):
                     if value := response.headers.get(name):
                         headers[name] = value
+                if status==206 and total:
+                    headers=_range_headers(content_type,first,first+length-1,total)
+                if request.scope.get("method")=="HEAD":
+                    return Response(status_code=status,headers=headers)
                 try:
                     engine.remember_stream(video_id, cand_url, duration)
                 except sqlite3.Error:
@@ -624,7 +666,7 @@ def api_change_source(track: TrackModel):
     return {"changed": engine.change_stream_source(track.video_id, track.artist, track.title, track.duration or "")}
 
 
-@app.get("/api/stream")
+@app.api_route("/api/stream",methods=["GET","HEAD"])
 def api_stream_query(request: Request, id: str = "", artist: str = "", title: str = "", duration: str = ""):
     return _proxy_audio_stream(id, artist, title, request, duration)
 
@@ -674,7 +716,28 @@ def mood(data: MoodPrompt):
 
 def check_catalog():
     # Only public metadata, never a user's library or listening history.
+    log = logging.getLogger("uvicorn.error")
     try:
+        db.init_db()
+        for i, (artist, title, duration) in enumerate((
+                ("Валентин Стрыкало", "Кладбище самолётов", "5:54"),
+                ("Men I Trust", "Numb", "3:39"))):
+            vid = f"q:{artist} - {title}"
+            req = Request({"type":"http","method":"GET","headers":[(b"range", b"bytes=0-1")]})
+            try:
+                response = _proxy_audio_stream(vid, artist, title, req, duration)
+                async def read_probe():
+                    if isinstance(response, StreamingResponse):
+                        return sum([len(chunk) async for chunk in response.body_iterator])
+                    return len(response.body)
+                log.info("Mini playback probe%d=%d bytes=%d", i, response.status_code, anyio.run(read_probe))
+            except HTTPException as error:
+                log.info("Mini playback probe%d=%d", i, error.status_code)
+        mood_tracks = engine.mood_mix("Для работы без слов",set())["tracks"]
+        log.info("Mini playback focus=%d", len(mood_tracks))
+        radio = engine.get_personalized_recommendations([], set(), recent_artists=[artist],
+                anchor={"artist":artist,"title":title,"video_id":vid})
+        log.info("Mini playback radio=%d", len(radio["tracks"]))
         rows = engine.get_personalized_recommendations([], set(), size=5)["tracks"]
         tracks = engine.search_catalog("Men I Trust Numb", set(), "all").get("tracks", [])
         samples = (tracks[:1] + rows[:2])
