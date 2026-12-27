@@ -81,14 +81,29 @@ def _rewrite(text, base):
     return "\n".join(result) + "\n"
 
 
+def _segment_slice(chunk, byte_range):
+    if not byte_range or chunk.status_code != 200:
+        return chunk
+    size = len(chunk.body)
+    m = re.fullmatch(r"bytes=(\d{0,18})-(\d{0,18})",byte_range)
+    if not m or not any(m.groups()):
+        raise HTTPException(416)
+    start = int(m[1]) if m[1] else max(0,size-int(m[2]))
+    end = min(size-1,int(m[2])) if m[1] and m[2] else size-1
+    if start>end:
+        raise HTTPException(416,headers={"Content-Range":f"bytes */{size}"})
+    return Response(chunk.body[start:end+1],status_code=206,media_type=chunk.media_type,
+                    headers={"Content-Range":f"bytes {start}-{end}/{size}", "Accept-Ranges":"bytes"})
+
+
 def _fetch(url, *, manifest=False, byte_range=""):
     if not _is_cdn(url):
         raise ValueError("Unexpected SoundCloud CDN URL")
-    if not manifest and not byte_range:
+    if not manifest:
         with _lock:
             cached = _warm.get(url)
             if cached and cached[0] > monotonic():
-                return cached[1]
+                return _segment_slice(cached[1], byte_range)
     headers = {"Range": byte_range} if byte_range else {}
     with _http.open(Request(url, headers=headers), timeout=4) as remote:
         data = remote.read(_MANIFEST_LIMIT + 1 if manifest else _SEGMENT_LIMIT + 1)
@@ -107,10 +122,15 @@ def _fetch(url, *, manifest=False, byte_range=""):
             "video/mp2t", "video/mp4", "application/octet-stream", "application/mp4", "binary/octet-stream"
         }):
             raise ValueError("Invalid HLS audio segment")
-        response_headers = {"Cache-Control": "no-store"}
+        if len(data)>=8 and data[4:8] in (b"ftyp", b"styp", b"moof", b"sidx"):
+            content_type = "audio/mp4"
+        elif data.startswith(b"ID3"):
+            content_type = "audio/mpeg"
+        response_headers = {"Cache-Control": "no-store","Accept-Ranges":"bytes"}
         if remote.status == 206 and remote.headers.get("Content-Range"):
             response_headers["Content-Range"] = remote.headers["Content-Range"]
-        return Response(data, status_code=remote.status, media_type=content_type, headers=response_headers)
+        return _segment_slice(Response(data, status_code=remote.status, media_type=content_type,
+                                       headers=response_headers), byte_range)
 
 
 def _warm_start(response):
@@ -190,6 +210,7 @@ def for_player(result, request):
     return Response(text, media_type=result.media_type, headers={"Cache-Control":"private, no-store"})
 
 
+@router.api_route("/playlist.m3u8", methods=["GET","HEAD"])
 @router.api_route("/playlist", methods=["GET","HEAD"])
 def playlist(request: APIRequest, id: str = "", refresh: bool = False):
     match = re.fullmatch(r"sc_track_([0-9]{1,20})", id)
@@ -208,7 +229,7 @@ def part(ref: str, request: APIRequest):
     if not item or item[1] <= monotonic():
         raise HTTPException(404, "Ссылка на аудио устарела")
     byte_range = request.headers.get("range", "")
-    if byte_range and not re.fullmatch(r"bytes=\d{1,18}-\d{0,18}", byte_range):
+    if byte_range and not re.fullmatch(r"bytes=(?:\d{1,18}-\d{0,18}|-\d{1,18})", byte_range):
         raise HTTPException(416, "Неподдерживаемый диапазон")
     try:
         return for_player(_fetch(item[0], byte_range=byte_range), request)

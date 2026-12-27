@@ -2365,11 +2365,18 @@ def _recording_candidates(rows, artist_key, title, seconds, groups=()):
         # duration alone or strip version labels (remix, sped up, live, etc.).
         simple = re.sub(r"\s*[\[(](?:official (?:audio|video)|prod\.? by [^)\]]+)[\])]\s*$",
                         "", track_title, flags=re.I)
-        if not seconds and not (official and _recording_title(simple) == wanted):
-            continue
         if official and (_recording_title(simple) == wanted or
                          _matches_recording(artist_key, wanted, [*credits,row.get("uploader")], simple)):
             yield (0, delta, track_id)
+            continue
+        if not seconds:
+            # Imported titles can have no clock yet. Require both explicit
+            # credits and a full title, in separate fields or in the upload.
+            if any(_recording_title(song)==wanted and _artist_key(name)==artist_key
+                   for split in re.finditer(r"\s+[-–—|]\s+",simple)
+                   for pair in [(simple[:split.start()],simple[split.end():])]
+                   for name,song in (pair,pair[::-1])):
+                yield (1,0,track_id)
             continue
         if not official and delta > 3:
             continue
@@ -2421,8 +2428,8 @@ def soundcloud_matches(artist: str, title: str, duration: str):
         if not matches:
             more = soundcloud.search_tracks(f"{_search_key(partners[0])} {title_key}", limit=30, playback=True)
             matches.extend(_recording_candidates(more, primary, title, seconds, {primary, artist_key}))
-    if not matches and seconds:
-        names = _release_credits(artist_name,title,seconds)
+    if not matches:
+        names = _release_credits(artist_name,title,seconds) if seconds else []
         groups = {artist_key}
         if names:
             keys = [_search_key(name).replace(" ","") for name in names]

@@ -490,33 +490,51 @@ function pruneWave() {
     prefetchQueueWindow(currentIndex);
 }
 
-let warming = false;
+const warming = new Set();
+let warmRetry;
 function prefetchQueueWindow(idx) {
-    if (warming || !queue.length || idx < 0 || (playbackWanted && (buffering || playbackLookup))) return;
+    if (!queue.length || idx < 0) return;
     const includeCurrent = !playbackWanted && !audio.getAttribute("src");
     const start = includeCurrent ? 0 : 1;
-    for (let offset = start; offset <= Math.min(3, queue.length-1); offset++) {
+    // Reserve capacity for the next tap even if the current lookup is slow.
+    // Drop obsolete lookups when the user switches lists or skips quickly.
+    const windowTracks = [];
+    for (let offset = start; offset <= Math.min(playbackWanted && buffering ? 1 : 3, queue.length-1); offset++) {
         const t = queue[isRadio() ? idx+offset : (idx+offset) % queue.length];
+        if (t) windowTracks.push(t);
+    }
+    for (const job of warming) {
+        if (job.track !== currentTrack && !windowTracks.includes(job.track) &&
+                !queue.slice(idx,idx+4).includes(job.track)) {
+            job.controller.abort();
+            preparedAudio.delete(job.track);
+            warming.delete(job);
+        }
+    }
+    for (const t of windowTracks) {
+        if (warming.size >= 2) break;
         if (!t?.video_id || readyAudio(t) || failedSequence.has(t.video_id)) continue;
-        warming = true;
-        const pending = {until: Date.now()+46000};
+        const job = {track:t,controller:new AbortController()};
+        warming.add(job);
+        const pending = {until: Date.now()+26500};
         preparedAudio.set(t, pending);
         requestJson("/api/prepare", {
             method:"POST", headers:{"Content-Type":"application/json"},
-            body:JSON.stringify(t), signal:AbortSignal.timeout(45000)
+            body:JSON.stringify(t), signal:AbortSignal.any([job.controller.signal,AbortSignal.timeout(26000)])
         }).then(result => {
             if (preparedAudio.get(t) !== pending) return;
             if (!result.id && result.via !== "unavailable") {
-                pending.until = Date.now()+5000;
+                pending.until = Date.now()+2500;
+                clearTimeout(warmRetry);
+                warmRetry=setTimeout(()=>prefetchQueueWindow(currentIndex),2650);
                 return;
             }
             preparedAudio.set(t, {...result, until:Date.now()+(result.id?165000:60000)});
             if (queue.includes(t)) pruneWave();
         }).catch(() => { pending.until = Date.now()+10000; }).finally(() => {
-            warming = false;
+            warming.delete(job);
             prefetchQueueWindow(currentIndex);
         });
-        break;
     }
 }
 audio.addEventListener("timeupdate", () => {
@@ -958,7 +976,7 @@ function startAudio(position = 0, changed = false) {
         return;
     }
     if (nativeHls && streamId.startsWith("sc_track_") && recoveryAttempts === (directFirst ? 1 : 0)) {
-        nativeManifest = "/api/soundcloud/hls/playlist?" + new URLSearchParams({media:window.miniAudio,id:streamId});
+        nativeManifest = "/api/soundcloud/hls/playlist.m3u8?" + new URLSearchParams({media:window.miniAudio,id:streamId});
         audio.src = nativeManifest;
         playAudio();
         return;
@@ -1900,6 +1918,7 @@ function openDrawer(title, { showPlChips = false, isArtistProfile = false } = {}
     const request = ++viewRequestId;
     queueVisible = false;
     const panel = document.getElementById("drawer-panel");
+    panel.classList.toggle("show-queue", currentMode === "queue");
     panel.classList.remove("hidden");
     panel.classList.toggle("artist-page", isArtistProfile);
     document.querySelector(".center-stage").inert = true;
@@ -3165,8 +3184,11 @@ on("refresh-wave-btn", "click", () => {
 on("nav-likes", "click", openLikesDrawer);
 on("nav-playlists", "click", openPlaylistsDrawer);
 
+// The queue and its two information tabs belong to the cover drawer.
+const queuePanel = document.querySelector(".rail");
+document.getElementById("standard-view").prepend(queuePanel);
 function toggleQueue() {
-    if (!document.getElementById("drawer-panel").classList.contains("hidden")) {
+    if (queueVisible) {
         minimizeDrawerToPlayer();
     } else {
         cancelSearch();
@@ -3175,7 +3197,8 @@ function toggleQueue() {
         viewHistory = [];
         openDrawer("Текущая очередь", { isArtistProfile: false });
         queueVisible = true;
-        renderTrackRowsInto(document.getElementById("tracks-container"), queue, false, queueOrigin);
+        queuePanel.querySelector('[data-panel="upcoming"]').click();
+        refreshQueueView();
     }
 }
 
@@ -3289,7 +3312,7 @@ bindMediaControls();
 document.addEventListener("visibilitychange", bindMediaControls);
 
 function renderRail() {
-    if (document.hidden || beatLight.closest("[inert]")) return;
+    if (document.hidden || !queueVisible) return;
     const list = document.getElementById("upcoming");
     const info = document.getElementById("metadata");
     const start = Math.max(0, currentIndex);

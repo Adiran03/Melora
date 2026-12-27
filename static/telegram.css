@@ -71,3 +71,23 @@ body.keyboard-open .center-stage {visibility:hidden}
 .shortcut-actions{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
 #shortcut-panel .profile-action{white-space:normal;height:auto;padding:9px 12px}
 #shortcut-manual{width:100%;margin-bottom:8px}
+.center-stage {padding-right:calc(2 * var(--edge))}
+#standard-view .rail {display:none}
+.show-queue #standard-view .rail {display:flex;position:static;width:100%;max-height:none;padding:0 0 12px;border:none;border-radius:0;box-shadow:none;background:none;gap:0}
+.show-queue .rail-tabs {background:var(--glass);border-radius:24px;padding:4px}
+.show-queue .rail-tabs button {font-size:13px}
+.show-queue .rail :is(#metadata,#preferences) {padding:18px 10px 6px}
+.show-queue #upcoming,.show-queue:has(#upcoming.hidden) #tracks-container {display:none}
+@media (max-width:850px) {
+ .center-stage {padding:18px 16px 12px;justify-content:safe center}
+ .player-hero {gap:clamp(12px,3.8dvh,34px)}
+ #hero-cover-btn.stack {width:min(59vw,33dvh, max(124px,calc(100dvh - var(--nav-h) - 394px)),320px)}
+ #hero-cover-btn:not(.stack) {width:min(84vw,44dvh,max(160px,calc(116dvh - var(--nav-h) - 410px)),400px)}
+}
+@media (max-width:850px) and (max-height:690px) {
+ .player-details {gap:6px}
+ .console {padding-block:6px 9px}
+ .hero-circles .main-circle {height:46px;width:46px}
+ #visualizer {height:16px}
+ .player-hero {gap:14px}
+}

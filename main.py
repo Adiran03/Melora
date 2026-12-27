@@ -376,7 +376,7 @@ def native_recording(request: Request, artist: str, title: str, duration: str = 
             params.update(artist=track.artist,title=track.title,duration=track.duration)
             path = "/api/stream"
         else:
-            path = "/api/soundcloud/hls/playlist"
+            path = "/api/soundcloud/hls/playlist.m3u8"
         return RedirectResponse(path + "?" + urlencode(params), status_code=307)
     for alt in engine.soundcloud_matches(artist[:200], title[:250], duration[:15])[:4]:
         playlist = soundcloud_hls.prepare(alt[9:], playback=True)
@@ -517,11 +517,21 @@ def _resume_audio(url, offset, end, size, validator):
     if validator:
         headers["If-Range"] = validator
     response = engine.open_url_stream(url, extra_headers=headers, timeout=5)
-    if (response.status != 206 or response.headers.get("Content-Range") != f"bytes {offset}-{end}/{size}"
-            or (validator and _validator(response) != validator)):
-        response.close()
+    try:
+        if validator and _validator(response) != validator:
+            raise OSError("Audio changed")
+        if response.status == 206 and response.headers.get("Content-Range") == f"bytes {offset}-{end}/{size}":
+            return response
+        # A CDN may ignore If-Range. Recover only the same versioned file,
+        # at the exact byte after the cached prefix.
+        if (response.status == 200 and validator and offset <= _AUDIO_HEAD_LIMIT
+                and response.headers.get("Content-Length") == str(size)):
+            if len(response.read(offset)) == offset:
+                return response
         raise OSError("Unexpected resume range")
-    return response
+    except Exception:
+        response.close()
+        raise
 
 
 async def _audio_chunks(upstream, prefix, url, first, length, size, validator=None):
@@ -624,6 +634,7 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
             try:
                 response = engine.open_url_stream(cand_url, extra_headers=extra, timeout=min(2.5, remaining))
                 status = response.status
+                supports_resume = status == 206
                 content_type = _audio_content_type(response, response.geturl())
                 content_range = response.headers.get("Content-Range")
                 first = 0
@@ -687,7 +698,7 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
                 except sqlite3.Error:
                     logger.warning("Could not cache audio source", exc_info=True)
                 if probe:
-                    if status == 206 and first == 0 and length == total:
+                    if supports_resume and first == 0 and length == total:
                         _save_head(cand_url, response, prefix, total, content_type)
                     return True  # finally closes the origin connection
                 upstream, response = response, None
@@ -724,7 +735,7 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
 
 
 # A small separate budget prevents stale background work starving play/seek.
-_probe_slots = threading.BoundedSemaphore(1)
+_probe_slots = threading.BoundedSemaphore(2)
 _sc_wave_slot = threading.BoundedSemaphore(1)
 
 
@@ -930,11 +941,72 @@ def mood(data: MoodPrompt):
     return engine.mood_mix(data.prompt, set(data.exclude), data.page, data.recent_artists, size=data.size)
 
 
+async def _check_player_routes():
+    # Opt-in deployment smoke check. One random media-only session, no login
+    # credentials, library, external calls to the app or diagnostics endpoint.
+    import httpx
+    from collections import deque
+    from secrets import token_urlsafe
+    log = logging.getLogger("uvicorn.error")
+    key, sid = token_urlsafe(32),token_urlsafe(32)
+    with tg.lock:
+        tg.sessions[sid] = dict(user={},profile="catalog",audio=key,expires=time.time()+300,calls=deque())
+        tg.media[key] = sid
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                base_url=tg.ORIGIN or "http://testserver",follow_redirects=True) as client:
+            for i, (artist, title, duration) in enumerate((
+                    ("Baby Cute","m3",""), ("9mice","LMFAO","2:34"), ("Хаски","Отопление","4:31"),
+                    ("Big Baby Tape","Windows","2:53"), ("Drake","God's Plan","3:18"),
+                    ("Men I Trust","Numb","3:39"), ("Валентин Стрыкало","Кладбище самолётов","5:54"),
+                    ("Baby Cute","m3","1:42"))):
+                start = time.monotonic()
+                try:
+                    response = await client.get("/api/play",params=dict(media=key,artist=artist,title=title,duration=duration),
+                                                headers={"Origin":"null","Range":"bytes=0-1"})
+                    response.raise_for_status()
+                    elapsed = round(1000*(time.monotonic()-start))
+                    if response.content.startswith(b"#EXTM3U"):
+                        parts = re.findall(r'(/api/soundcloud/hls/part/[a-zA-Z0-9_-]+\?media=[a-zA-Z0-9_-]+)',response.text)
+                        # Exercise the init, two consecutive chunks and a seek.
+                        sizes=[]
+                        for path in dict.fromkeys(parts[:3]+parts[-1:]):
+                            chunk=await client.get(path,headers={"Origin":"null","Range":"bytes=0-"})
+                            chunk.raise_for_status()
+                            if len(chunk.content)<32:
+                                raise ValueError()
+                            sizes.append(len(chunk.content))
+                        log.info("Mini playback web%d hls=%d ms=%d chunks=%d bytes=%d",i,response.status_code,
+                                 elapsed,len(sizes),sum(sizes))
+                    else:
+                        if response.status_code!=206 or len(response.content)!=2:
+                            raise ValueError()
+                        data=await client.get(response.url,headers={"Origin":"null","Range":"bytes=0-"})
+                        data.raise_for_status()
+                        seek=await client.get(response.url,headers={"Range":"bytes=250000-254095"})
+                        if (seek.status_code!=206 or data.content[250000:254096]!=seek.content
+                                or len(data.content)!=int(data.headers["content-length"])):
+                            raise ValueError()
+                        log.info("Mini playback web%d direct=%d ms=%d bytes=%d",i,data.status_code,elapsed,len(data.content))
+                except httpx.HTTPStatusError as err:
+                    log.info("Mini playback web%d fail=%d",i,err.response.status_code)
+                except Exception as err:
+                    log.info("Mini playback web%d error=%s",i,type(err).__name__)
+    finally:
+        with tg.lock:
+            tg.media.pop(key,None)
+            tg.sessions.pop(sid,None)
+
+
 def check_catalog():
     # Only public metadata, never a user's library or listening history.
     log = logging.getLogger("uvicorn.error")
     try:
         db.init_db()
+        if os.getenv("MINI_CATALOG_CHECK")=="1":
+            import asyncio
+            asyncio.run(_check_player_routes())
+            return
         for i, (artist, title, duration) in enumerate((
                 ("Big Baby Tape", "Windows", "2:53"),
                 ("Slava Marlow", "Снова я напиваюсь", "1:57"),
