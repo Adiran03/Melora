@@ -678,14 +678,23 @@ function guardPlayback() {
     const check = () => {
         if (request !== playRequestId || !playbackWanted) return;
         if (!navigator.onLine) return waitForConnection();
-        if (Date.now() - started >= 36000) return failPlayback();
+        if (Date.now() - started >= 30000) return failPlayback(true);
         recoveryDeadline = setTimeout(check, 500);
     };
     recoveryDeadline = setTimeout(check, 500);
 }
 
-function failPlayback() {
+function failPlayback(deadline=false) {
     if (!navigator.onLine) return waitForConnection();
+    // A fatal media error may arrive before the seekable copy. Only a
+    // pause, new selection or the overall deadline should cancel both.
+    if (!deadline && fileRescue && !playbackRecorded && playbackWanted) {
+        fileRescue.waiting = true;
+        cancelPlaybackTimer();
+        stopHls();
+        setBuffering(true);
+        return;
+    }
     cancelRescue();
     const position = playbackRecorded ? checkpoint() : 0;
     stopRecovery();
@@ -787,7 +796,13 @@ async function rescuePlayer() {
         if (controller===fileRescue && request===playRequestId && playbackWanted &&
             !playbackRecorded && buffering && currentTrack===track) playBuffered(blob,resumePosition);
     } catch { /* Leave the primary transport running. */ }
-    finally { if (controller===fileRescue) fileRescue=null; }
+    finally {
+        if (controller===fileRescue) {
+            fileRescue=null;
+            if (controller.waiting && request===playRequestId && playbackWanted &&
+                    !playbackRecorded && currentTrack===track) failPlayback();
+        }
+    }
 }
 function releaseLocalStream() {
     if (localStream) URL.revokeObjectURL(localStream);
@@ -866,7 +881,7 @@ async function findAlternateAudio(track, position) {
 
 function recoverPlayback() {
     smartTransition?.cancel();
-    if (!playbackWanted || !currentTrack || playbackRetryPending || playbackLookup) return;
+    if (!playbackWanted || !currentTrack || playbackRetryPending || playbackLookup || fileRescue?.waiting) return;
     cancelPlaybackTimer();
     if (!navigator.onLine) return waitForConnection();
     if (offlinePosition !== null) return;

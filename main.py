@@ -1027,62 +1027,8 @@ def check_catalog():
     log = logging.getLogger("uvicorn.error")
     try:
         db.init_db()
-        if os.getenv("MINI_CATALOG_CHECK")=="1":
-            import asyncio
-            asyncio.run(_check_player_routes())
-            return
-        for i, (artist, title, duration) in enumerate((
-                ("Big Baby Tape", "Windows", "2:53"),
-                ("Slava Marlow", "Снова я напиваюсь", "1:57"),
-                ("Drake", "God's Plan", "3:18"),
-                ("9mice", "LMFAO", "2:34"),
-                ("Валентин Стрыкало", "Кладбище самолётов", "5:54"),
-                ("Хаски", "Отопление", "4:31"),
-                ("Men I Trust", "Numb", "3:39"))):
-            vid = f"q:{artist} - {title}"
-            req = Request({"type":"http","method":"GET","headers":[]})
-            req.state.audio_key = "probe"
-            try:
-                redirect = play_catalog(req, artist, title, duration)
-                from urllib.parse import parse_qs
-                location = urlsplit(redirect.headers["location"])
-                resolved = parse_qs(location.query)["id"][0]
-                if location.path == "/api/stream":
-                    probe = Request({"type":"http","method":"GET","headers":[(b"range",b"bytes=0-4095")]})
-                    head = _proxy_audio_stream(resolved,artist,title,probe,duration)
-                    log.info("Mini playback direct%d=%d bytes=%s", i, head.status_code,head.headers.get("content-length"))
-                    continue
-                result = soundcloud_hls.playlist(req, resolved)
-                refs = re.findall(rb"/api/soundcloud/hls/part/([A-Za-z0-9_-]+)\?media=probe", result.body)
-                if refs:
-                    segment = soundcloud_hls.part(refs[1 if len(refs)>1 and b"#EXT-X-MAP" in result.body else 0].decode(), req)
-                    log.info("Mini playback native%d=%d bytes=%d parts=%d",i,segment.status_code,len(segment.body),len(refs))
-            except HTTPException as error:
-                log.info("Mini playback native%d=%d", i, error.status_code)
-                query = f"{engine._search_key(artist)} {engine._search_key(title)}"
-                rows = soundcloud_parser.search_tracks(query,limit=30,playback=True)
-                seconds = engine._parse_duration_sec(duration)
-                close = sum(abs((row.get("duration") or 0)-seconds)<=4 for row in rows)
-                names = engine._release_credits(artist,title,seconds)
-                log.info("Mini playback sample%d rows=%d close=%d credits=%d matches=%d", i,
-                         len(rows),close,len(names),len(engine.soundcloud_matches(artist,title,duration)))
-        tracks = engine._audius_search_tracks("RAC",set())
-        log.info("Mini playback audius=%d",len(tracks))
-        if tracks:
-            row = tracks[0]
-            log.info("Mini playback audiusAudio=%s",_probe_direct(row["video_id"], TrackModel(**row)))
-        mood_tracks = engine.mood_mix("Для работы без слов",set())["tracks"]
-        log.info("Mini playback focus=%d", len(mood_tracks))
-        radio = engine.get_personalized_recommendations([], set(), recent_artists=[artist],
-                anchor={"artist":artist,"title":title,"video_id":vid})
-        log.info("Mini playback radio=%d", len(radio["tracks"]))
-        rows = engine.get_personalized_recommendations([], set(), size=5)["tracks"]
-        tracks = engine.search_catalog("Men I Trust Numb", set(), "all").get("tracks", [])
-        samples = (tracks[:1] + rows[:2])
-        playable = any(_prepare_audio(TrackModel(**track)).get("via") in ("direct", "hls")
-                       for track in samples)
-        logging.getLogger("uvicorn.error").info("Mini catalog wave=%d search=%d audio=%s",
-                                               len(rows), len(tracks), playable)
+        import asyncio
+        asyncio.run(_check_player_routes())
     except Exception as exc:
         logging.getLogger("uvicorn.error").warning("Mini catalog check: %s", type(exc).__name__)
 

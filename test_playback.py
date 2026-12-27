@@ -216,6 +216,37 @@ class MiniPlayback(unittest.TestCase):
         self.assertEqual(self.client.post("/api/audio-buffer?media="+self.url.split("media=")[1],json=item).status_code,401)
         self.assertEqual(self.client.post("/api/audio-buffer",json={**item,"video_id":"https://example.test"},headers=self.headers).status_code,400)
 
+    def test_mobile_buffer_decodes_after_remux(self):
+        import av
+        hls=main.soundcloud_hls
+        data=io.BytesIO()
+        opts={"movflags":"empty_moov+default_base_moof+frag_keyframe","frag_duration":"500000"}
+        with av.open(data,mode="w",format="mp4",options=opts) as dst:
+            stream=dst.add_stream("aac",rate=44100)
+            for _ in range(90):
+                frame=av.AudioFrame(format="fltp",layout="stereo",samples=1024)
+                frame.sample_rate=44100
+                for plane in frame.planes:
+                    plane.update(bytes(plane.buffer_size))
+                for packet in stream.encode(frame):
+                    dst.mux(packet)
+            for packet in stream.encode():
+                dst.mux(packet)
+        raw=data.getvalue()
+        split=raw.index(b"moof")-4
+        parts={"init":raw[:split],"first":raw[split:]}
+        manifest=main.Response('#EXTM3U\n#EXT-X-MAP:URI="/api/soundcloud/hls/part/init"\n'
+                               '#EXTINF:2.1,\n/api/soundcloud/hls/part/first\n#EXT-X-ENDLIST')
+        item=dict(video_id="sc_track_1",artist="a",title="b",duration="0:02")
+        with patch.object(hls,"prepare",return_value=manifest),patch.object(hls,"_buffer_part",side_effect=parts.get):
+            res=self.client.post("/api/audio-buffer",json=item,headers=self.headers)
+            self.assertEqual(res.status_code,200)
+            self.assertEqual(res.headers["content-type"],"audio/mp4")
+            with av.open(io.BytesIO(res.content)) as src:
+                self.assertGreater(sum(f.samples for f in src.decode(audio=0)),88000)
+            item["duration"]="2:40"
+            self.assertEqual(self.client.post("/api/audio-buffer",json=item,headers=self.headers).status_code,404)
+
     def test_cover(self):
         from urllib.parse import quote
         url = "/api/cover.jpg?media=" + self.url.split("media=")[1] + "&src="
