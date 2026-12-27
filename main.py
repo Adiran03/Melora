@@ -858,6 +858,16 @@ def api_prepare(track: TrackModel):
         _probe_slots.release()
 
 
+@app.post("/api/audio-buffer")
+def api_audio_buffer(track: TrackModel):
+    # A mobile player can request one compatible, seekable recording while
+    # the current track plays. The media-only token cannot authorize a POST.
+    ref = re.fullmatch(r"sc_track_(\d{1,20})",track.video_id)
+    if not ref:
+        raise HTTPException(400)
+    return soundcloud_hls.playback_buffer(ref[1],engine._parse_duration_sec(track.duration))
+
+
 class WaveSoundCloud(BaseModel):
     artists: list[str] = Field(max_length=2)
     mode: Literal["all", "discover", "foreign", "ru"]
@@ -978,6 +988,20 @@ async def _check_player_routes():
                             sizes.append(len(chunk.content))
                         log.info("Mini playback web%d hls=%d ms=%d chunks=%d bytes=%d",i,response.status_code,
                                  elapsed,len(sizes),sum(sizes))
+                        if i in (0,1,2,4):
+                            import av, io
+                            ref = response.url.params["id"][9:]
+                            then = time.monotonic()
+                            packed = await anyio.to_thread.run_sync(soundcloud_hls.playback_buffer,
+                                                                ref,engine._parse_duration_sec(duration))
+                            with av.open(io.BytesIO(packed.body)) as src:
+                                frames=src.decode(audio=0)
+                                first=next(frames)
+                                last=first
+                                for frame in frames:
+                                    last=frame
+                                log.info("Mini playback decode%d seconds=%d ms=%d bytes=%d",i,
+                                         round(last.time-first.time),round(1000*(time.monotonic()-then)),len(packed.body))
                     else:
                         if response.status_code!=206 or len(response.content)!=2:
                             raise ValueError()

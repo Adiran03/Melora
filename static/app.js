@@ -530,6 +530,7 @@ function prefetchQueueWindow(idx) {
                 return;
             }
             preparedAudio.set(t, {...result, until:Date.now()+(result.id?165000:60000)});
+            warmNextFile();
             if (queue.includes(t)) pruneWave();
         }).catch(() => { pending.until = Date.now()+10000; }).finally(() => {
             warming.delete(job);
@@ -685,6 +686,7 @@ function guardPlayback() {
 
 function failPlayback() {
     if (!navigator.onLine) return waitForConnection();
+    cancelRescue();
     const position = playbackRecorded ? checkpoint() : 0;
     stopRecovery();
     if (currentTrack) {
@@ -714,6 +716,79 @@ function failPlayback() {
 }
 
 let localStream = "", triedFile = false;
+let nextFile, rescueTimer, fileRescue, triedBuffer = false;
+async function mobileFile(track, source, signal) {
+    if (!source?.id) throw Error("No source");
+    const item = {...track,video_id:source.id};
+    if (source.via === "direct") return (await fetchAudioFile(item,signal)).blob;
+    const res = await fetch("/api/audio-buffer", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        signal,body:JSON.stringify(item)
+    });
+    const size = Number(res.headers.get("content-length"));
+    if (res.status!==200 || !/^audio\/(mpeg|mp4)/.test(res.headers.get("content-type")) ||
+            !(size>1024 && size<=10*1024*1024)) {
+        res.body?.cancel().catch(()=>{});
+        throw Error("No mobile buffer");
+    }
+    const blob = await res.blob();
+    if (blob.size!==size) throw Error("Short read");
+    return blob;
+}
+
+// Keep exactly one next recording in RAM. No file URLs or audio in storage.
+function warmNextFile() {
+    if (!playbackRecorded || !playbackWanted || buffering || audio.paused ||
+            repeatOne || navigator.connection?.saveData) return;
+    const t = queue[nextPlayable(currentIndex+1)];
+    if (nextFile?.track===t) return;
+    nextFile?.controller.abort();
+    nextFile = null;
+    const source = t && readyAudio(t);
+    if (!source?.id || t===currentTrack || durationSeconds(t.duration)>420) return;
+    const job = nextFile = {track:t,controller:new AbortController()};
+    mobileFile(t,source,AbortSignal.any([job.controller.signal,AbortSignal.timeout(20000)]))
+        .then(blob=>{ if (job===nextFile) job.blob=blob; }).catch(()=>{});
+}
+
+function cancelRescue() {
+    clearTimeout(rescueTimer);
+    fileRescue?.abort();
+    fileRescue = null;
+}
+function playBuffered(blob,position) {
+    stopRecovery();
+    cancelRescue();
+    stopHls();
+    releaseLocalStream();
+    nativeLookup=false;
+    nativeManifest="";
+    resumePosition=position;
+    triedBuffer=true;
+    localStream=URL.createObjectURL(blob);
+    audio.src=localStream;
+    playAudio();
+}
+
+// Media requests in Telegram can stall without an error event. Race the
+// existing transport with a complete, seekable file of the same recording.
+async function rescuePlayer() {
+    if (fileRescue || triedBuffer || !playbackWanted || !currentTrack || !buffering ||
+            !navigator.onLine || localStream || playbackRecorded) return;
+    const track=currentTrack, request=playRequestId;
+    const controller=fileRescue=new AbortController();
+    const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(21000)]);
+    try {
+        const id=alternateStreamId || track.video_id;
+        const source=id.startsWith("sc_track_") ? {id,via:"hls"} :
+            await requestJson("/api/resolve",{method:"POST",headers:{"Content-Type":"application/json"},
+                signal,body:JSON.stringify(track)});
+        const blob=await mobileFile(track,source,signal);
+        if (controller===fileRescue && request===playRequestId && playbackWanted &&
+            !playbackRecorded && buffering && currentTrack===track) playBuffered(blob,resumePosition);
+    } catch { /* Leave the primary transport running. */ }
+    finally { if (controller===fileRescue) fileRescue=null; }
+}
 function releaseLocalStream() {
     if (localStream) URL.revokeObjectURL(localStream);
     localStream = "";
@@ -795,6 +870,12 @@ function recoverPlayback() {
     cancelPlaybackTimer();
     if (!navigator.onLine) return waitForConnection();
     if (offlinePosition !== null) return;
+    if (localStream && triedBuffer) {
+        releaseLocalStream();
+        startAudio(checkpoint());
+        return;
+    }
+    void rescuePlayer();
     guardPlayback();
     const position = checkpoint();
     if (nativeManifest && window.Hls?.isSupported()) {
@@ -990,6 +1071,7 @@ function startAudio(position = 0, changed = false) {
 }
 
 function pauseAudio() {
+    cancelRescue();
     smartTransition?.cancel();
     waveAdvance = null;
     window.meloraPlayerEvent?.("cancel");
@@ -1063,6 +1145,7 @@ audio.addEventListener("playing", () => {
         audio.pause();
         return;
     }
+    cancelRescue();
     smartTransition?.playing();
     bindMediaControls();
     mediaArtwork = null;
@@ -1080,6 +1163,7 @@ audio.addEventListener("playing", () => {
     prefetchQueueWindow(currentIndex);
     if (!playbackRecorded && currentTrack) {
         playbackRecorded = true;
+        warmNextFile();
         const expected = /^(\d+):(\d{2})$/.exec(currentTrack.duration || "");
         if (expected && Number.isFinite(audio.duration) && audio.duration > Number(expected[1])*60 + Number(expected[2]) + 7) {
             showHud(currentTrack.title + " · более длинная версия " + fmtTime(audio.duration));
@@ -1221,6 +1305,8 @@ function playAt(idx, afterUnavailable = false, position = 0, automatic = false) 
         idx = 0;
     }
     playRequestId++;
+    cancelRescue();
+    triedBuffer=false;
     stopRecovery();
     if (!afterUnavailable) failedSequence.clear();
     autoAdvance = automatic || afterUnavailable;
@@ -1257,7 +1343,14 @@ function playAt(idx, afterUnavailable = false, position = 0, automatic = false) 
     if (isRadio()) maintainWaveBuffer();
     updateWaveBasis();
     setSeekDisplay(0, "0:00", currentTrack.duration || "0:00", false);
-    startAudio(position);
+    const buffered = nextFile?.track===currentTrack && nextFile.blob;
+    nextFile?.controller.abort();
+    nextFile=null;
+    if (buffered) playBuffered(buffered,position);
+    else {
+        startAudio(position);
+        rescueTimer=setTimeout(rescuePlayer,3500);
+    }
     updateAllPlayerUI();
     prefetchQueueWindow(idx);
     if (isRadio()) refreshQueueView();

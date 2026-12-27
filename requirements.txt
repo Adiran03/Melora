@@ -1,4 +1,5 @@
 fastapi
+av==19.1.0
 uvicorn
 yt-dlp>=2025.10.22
 python-telegram-bot>=22.5,<23

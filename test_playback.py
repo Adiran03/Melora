@@ -185,6 +185,37 @@ class MiniPlayback(unittest.TestCase):
         self.client.post(link,json={"key":""},headers=self.headers)
         self.assertEqual(self.client.post(path,json=data).status_code,403)
 
+    def test_hls_warm_range(self):
+        hls=main.soundcloud_hls
+        data=main.Response(self.data,media_type="audio/mp4")
+        url="https://cf-media.sndcdn.com/part"
+        with patch.dict(hls._warm,{url:(float("inf"),data)}),patch.object(hls._http,"open") as upstream:
+            for value, expected in (("bytes=0-1",self.data[:2]),("bytes=-18",self.data[-18:]),
+                                    ("bytes=200-",self.data[200:])):
+                result=hls._fetch(url,byte_range=value)
+                self.assertEqual(result.status_code,206)
+                self.assertEqual(result.body,expected)
+                self.assertEqual(result.headers["accept-ranges"],"bytes")
+            upstream.assert_not_called()
+
+    def test_full_after_ignored_range(self):
+        self.data*=15
+        def fake(url,extra_headers,timeout):
+            res=self.origin(url,extra_headers,timeout)
+            res.headers["ETag"]="same"
+            return res
+        engine.open_url_stream.side_effect=fake
+        self.status=200
+        self.assertTrue(main._probe_direct("q:test",main.TrackModel(video_id="q:test",artist="a",title="b")))
+        self.assertNotIn(self.source,main._heads)
+        main._heads[self.source]=(float("inf"),self.data[:65536],len(self.data),"audio/mpeg","same")
+        self.assertEqual(self.client.get(self.url,headers={"Range":"bytes=0-"}).content,self.data)
+
+    def test_no_buffer_with_media_only_token(self):
+        item=dict(video_id="sc_track_1",artist="a",title="b")
+        self.assertEqual(self.client.post("/api/audio-buffer?media="+self.url.split("media=")[1],json=item).status_code,401)
+        self.assertEqual(self.client.post("/api/audio-buffer",json={**item,"video_id":"https://example.test"},headers=self.headers).status_code,400)
+
     def test_cover(self):
         from urllib.parse import quote
         url = "/api/cover.jpg?media=" + self.url.split("media=")[1] + "&src="

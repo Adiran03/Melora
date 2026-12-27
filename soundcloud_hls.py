@@ -1,10 +1,11 @@
 """Serve public SoundCloud HLS via same-origin, bounded CDN requests."""
 from collections import OrderedDict
-from concurrent.futures import Future, TimeoutError
+from concurrent.futures import Future, TimeoutError, ThreadPoolExecutor
+from io import BytesIO
 from http.client import HTTPException as TransportError
 import re
 import secrets
-from threading import Lock
+from threading import Lock, BoundedSemaphore
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
@@ -26,6 +27,90 @@ _lock = Lock()
 _MANIFEST_LIMIT = 1024 * 1024
 _SEGMENT_LIMIT = 8 * 1024 * 1024
 _TTL = 1800
+_buffer_slots = BoundedSemaphore(2)
+_chunk_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="mobile-buffer")
+_file_limit = 10*1024*1024
+
+
+def _pack_audio(data):
+    """Repackage clear AAC/MP3 without re-encoding. No filesystem/network inputs."""
+    import av
+    mime = "audio/mp4" if data[4:8] == b"ftyp" else "audio/mpeg"
+    output = BytesIO()
+    with av.open(BytesIO(data), mode="r", format="mov" if mime=="audio/mp4" else "mp3",
+                 options={"protocol_whitelist":"pipe","enable_drefs":"0"}) as source:
+        stream = source.streams.audio[0]
+        codec = stream.codec_context.name
+        if codec not in ("aac","mp3","mp3float"):
+            raise ValueError("Unsupported audio")
+        kind = "mp4" if codec=="aac" else "mp3"
+        with av.open(output, mode="w", format=kind) as dest:
+            target = dest.add_stream_from_template(stream)
+            count = 0
+            for packet in source.demux(stream):
+                if packet.dts is None:
+                    continue
+                packet.stream = target
+                dest.mux(packet)
+                count += 1
+                if output.tell() > _file_limit:
+                    raise ValueError("Buffer limit")
+    if count < 10 or output.tell() > _file_limit:
+        raise ValueError("Incomplete audio")
+    return output.getvalue(), "audio/mp4" if kind=="mp4" else "audio/mpeg"
+
+
+def _buffer_part(ref):
+    with _lock:
+        entry = _segments.get(ref)
+    if not entry or entry[1] <= monotonic():
+        raise ValueError("Expired part")
+    chunk = _fetch(entry[0])
+    if chunk.status_code != 200 or chunk.body.startswith(b"#EXTM3U"):
+        raise ValueError("Incomplete part")
+    return chunk.body
+
+
+def _collect_audio(playlist):
+    # Keep one small window of requests. Only use IDs from the server's own
+    # validated playlist, never a caller-provided URL or playlist.
+    text = playlist.body.decode()
+    if "#EXT-X-ENDLIST" not in text or any(tag in text for tag in
+            ("#EXT-X-BYTERANGE", "#EXT-X-STREAM-INF", "#EXT-X-DISCONTINUITY", "#EXT-X-KEY")):
+        raise ValueError("Use native player")
+    refs = re.findall(r'/api/soundcloud/hls/part/([A-Za-z0-9_-]+)', text)
+    if not 1 <= len(refs) <= 64 or text.count("#EXT-X-MAP:") > 1:
+        raise ValueError("Use native player")
+    deadline = monotonic()+14
+    data = bytearray()
+    for i in range(0,len(refs),3):
+        if monotonic() >= deadline:
+            raise TimeoutError()
+        batch = [_chunk_pool.submit(_buffer_part,ref) for ref in refs[i:i+3]]
+        for job in batch:
+            part = job.result(timeout=max(0,deadline-monotonic()))
+            if len(data)+len(part) > _file_limit:
+                raise ValueError("Buffer limit")
+            data.extend(part)
+    return _pack_audio(data)
+
+
+def playback_buffer(track_id, duration):
+    if not _buffer_slots.acquire(blocking=False):
+        raise HTTPException(503)
+    try:
+        playlist = prepare(track_id)
+        if not playlist:
+            raise HTTPException(404)
+        seconds = sum(map(float,re.findall(rb"#EXTINF:(\d+(?:\.\d+)?)",playlist.body)))
+        if not 1 < seconds <= 420 or (duration and abs(seconds-duration)>max(6,duration*.04)):
+            raise HTTPException(404)
+        data, mime = _collect_audio(playlist)
+        return Response(data,media_type=mime,headers={"Cache-Control":"private, no-store"})
+    except (IndexError, ValueError, OSError, TransportError, TimeoutError, RuntimeError) as error:
+        raise HTTPException(502,"Попробуй потоковое воспроизведение") from error
+    finally:
+        _buffer_slots.release()
 
 
 def _is_cdn(url):
