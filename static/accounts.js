@@ -489,7 +489,7 @@
             const account = active;
             const first = window.libraryStart(account);
             if (!open && account) {
-                await Promise.race([first,new Promise(resolve=>setTimeout(resolve,1500))]);
+                await Promise.race([first,new Promise(resolve=>setTimeout(resolve,3500))]);
                 if (active===account) void loadWave(false);
             }
         } catch (error) {

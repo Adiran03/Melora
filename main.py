@@ -759,11 +759,22 @@ def _catalog_source(track, direct):
         if _probe_direct(vid, track):
             return {"id":vid, "via":"direct"}
     else:
+        fallback = []
         for alt in engine.soundcloud_matches(track.artist, track.title, track.duration)[:4]:
             # Only hand out a stream once its first audio bytes were fetched.
-            manifest = soundcloud_hls.prepare(alt[9:])
+            try:
+                manifest = soundcloud_hls.prepare(alt[9:])
+            except (HTTPException, OSError, TransportError, ValueError):
+                manifest = None
             if manifest and _full_playlist(manifest, track.duration):
                 return {"id":alt, "via":"hls"}
+            if not manifest:
+                fallback.append(alt)
+        # A CDN failure on HLS need not affect the progressive recording.
+        # Never retry a known preview as the full song.
+        for alt in fallback[:2]:
+            if _probe_direct(alt, track):
+                return {"id":alt, "via":"direct"}
 
 
 @app.post("/api/resolve")

@@ -463,16 +463,30 @@ function coolDown(track) {
     if (unavailableWave.size > 200) unavailableWave.delete(unavailableWave.keys().next().value);
 }
 
-function pruneWave() {
-    if (!isRadio() || currentIndex < 0 || !currentTrack || waveDrops >= 3) return;
-    const idle = !playbackWanted && !audio.getAttribute("src") && !audio.srcObject &&
+function untouchedWave() {
+    return !playbackWanted && !audio.getAttribute("src") && !audio.srcObject &&
         !playbackRecorded && !pausedRecovery && !failedSequence.has(currentTrack.video_id);
+}
+
+function pruneWave() {
+    if (!isRadio() || currentIndex < 0 || !currentTrack || waveDrops >= RADIO_LIMIT) return;
+    const idle = untouchedWave();
     const start = idle ? currentIndex : currentIndex + 1;
     const tail = queue.slice(start);
     // Keep an outage from draining the queue. Require a verified replacement.
     const playable = tail.findIndex(t => readyAudio(t)?.id);
-    if (playable < 0) return;
-    const dropped = new Set(tail.filter(t => readyAudio(t)?.via === "unavailable").slice(0, 3-waveDrops));
+    if (playable < 0) {
+        // All upcoming probes failed. Keep the current player intact and
+        // try one fresh batch, never loop through a provider outage.
+        if (tail.length && !waveDrops && !waveRequest && !waveAdvance &&
+                tail.every(t=>readyAudio(t)?.via==="unavailable")) {
+            tail.forEach(coolDown);
+            waveDrops=1;
+            void extendWave(true).catch(()=>{});
+        }
+        return;
+    }
+    const dropped = new Set(tail.filter(t => readyAudio(t)?.via === "unavailable").slice(0, RADIO_LIMIT-waveDrops));
     if (!dropped.size) return;
     const head = queue.slice(0, start);
     const kept = spacedWaveTail(head, tail.filter(t => !dropped.has(t)));
@@ -482,6 +496,7 @@ function pruneWave() {
     queue = head.concat(kept);
     if (idle && dropped.has(currentTrack)) {
         currentTrack = queue[currentIndex];
+        if (queueOrigin === "wave" && waveMode !== "track") rememberOpening(currentTrack);
         setSeekDisplay(0, "0:00", currentTrack.duration || "0:00", false);
         updateAllPlayerUI();
     }
@@ -499,8 +514,10 @@ function prefetchQueueWindow(idx) {
     // Reserve capacity for the next tap even if the current lookup is slow.
     // Drop obsolete lookups when the user switches lists or skips quickly.
     const windowTracks = [];
-    for (let offset = start; offset <= Math.min(playbackWanted && buffering ? 1 : 3, queue.length-1); offset++) {
+    const budget = playbackWanted && buffering ? 1 : 3;
+    for (let offset = start; offset < queue.length && windowTracks.length < budget+1-start; offset++) {
         const t = queue[isRadio() ? idx+offset : (idx+offset) % queue.length];
+        if (isRadio() && readyAudio(t)?.via === "unavailable") continue;
         if (t) windowTracks.push(t);
     }
     for (const job of warming) {
@@ -532,7 +549,12 @@ function prefetchQueueWindow(idx) {
             preparedAudio.set(t, {...result, until:Date.now()+(result.id?165000:60000)});
             warmNextFile();
             if (queue.includes(t)) pruneWave();
-        }).catch(() => { pending.until = Date.now()+10000; }).finally(() => {
+        }).catch(() => {
+            if (preparedAudio.get(t) !== pending) return;
+            pending.until = Date.now()+10000;
+            clearTimeout(warmRetry);
+            warmRetry=setTimeout(()=>prefetchQueueWindow(currentIndex),10100);
+        }).finally(() => {
             warming.delete(job);
             prefetchQueueWindow(currentIndex);
         });
@@ -688,7 +710,7 @@ function failPlayback(deadline=false) {
     if (!navigator.onLine) return waitForConnection();
     // A fatal media error may arrive before the seekable copy. Only a
     // pause, new selection or the overall deadline should cancel both.
-    if (!deadline && fileRescue && !playbackRecorded && playbackWanted) {
+    if (!deadline && fileRescue && playbackWanted) {
         fileRescue.waiting = true;
         cancelPlaybackTimer();
         stopHls();
@@ -756,8 +778,8 @@ function warmNextFile() {
     const source = t && readyAudio(t);
     if (!source?.id || t===currentTrack || durationSeconds(t.duration)>420) return;
     const job = nextFile = {track:t,controller:new AbortController()};
-    mobileFile(t,source,AbortSignal.any([job.controller.signal,AbortSignal.timeout(20000)]))
-        .then(blob=>{ if (job===nextFile) job.blob=blob; }).catch(()=>{});
+    job.pending = mobileFile(t,source,AbortSignal.any([job.controller.signal,AbortSignal.timeout(20000)]))
+        .then(blob=>job.blob=blob).catch(()=>null);
 }
 
 function cancelRescue() {
@@ -781,26 +803,33 @@ function playBuffered(blob,position) {
 
 // Media requests in Telegram can stall without an error event. Race the
 // existing transport with a complete, seekable file of the same recording.
-async function rescuePlayer() {
+async function rescuePlayer(warm) {
     if (fileRescue || triedBuffer || !playbackWanted || !currentTrack || !buffering ||
-            !navigator.onLine || localStream || playbackRecorded) return;
+            !navigator.onLine || localStream || offlinePosition !== null) return;
     const track=currentTrack, request=playRequestId;
-    const controller=fileRescue=new AbortController();
+    const controller=fileRescue=warm?.controller || new AbortController();
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(21000)]);
     try {
+        if (warm) {
+            const blob=await warm.pending;
+            if (controller!==fileRescue || request!==playRequestId || !playbackWanted ||
+                    offlinePosition!==null || !buffering || currentTrack!==track) return;
+            if (blob) return playBuffered(blob,resumePosition);
+        }
         const id=alternateStreamId || track.video_id;
-        const source=id.startsWith("sc_track_") ? {id,via:"hls"} :
+        const source=id.startsWith("sc_track_") ? {id,via:preferDirectStream===id?"direct":"hls"} :
             await requestJson("/api/resolve",{method:"POST",headers:{"Content-Type":"application/json"},
                 signal,body:JSON.stringify(track)});
         const blob=await mobileFile(track,source,signal);
         if (controller===fileRescue && request===playRequestId && playbackWanted &&
-            !playbackRecorded && buffering && currentTrack===track) playBuffered(blob,resumePosition);
+            offlinePosition===null && buffering && currentTrack===track)
+            playBuffered(blob,playbackRecorded ? checkpoint() : resumePosition);
     } catch { /* Leave the primary transport running. */ }
     finally {
         if (controller===fileRescue) {
             fileRescue=null;
             if (controller.waiting && request===playRequestId && playbackWanted &&
-                    !playbackRecorded && currentTrack===track) failPlayback();
+                    offlinePosition===null && buffering && currentTrack===track) failPlayback();
         }
     }
 }
@@ -966,6 +995,10 @@ function watchBuffering() {
     guardPlayback();
     setBuffering(true);
     if (playbackTimer !== undefined) return;
+    if (playbackRecorded && !localStream && !fileRescue) {
+        clearTimeout(rescueTimer);
+        rescueTimer=setTimeout(rescuePlayer,3500);
+    }
     const request = playRequestId;
     playbackTimer = setTimeout(() => {
         if (request === playRequestId) recoverPlayback();
@@ -1358,13 +1391,14 @@ function playAt(idx, afterUnavailable = false, position = 0, automatic = false) 
     if (isRadio()) maintainWaveBuffer();
     updateWaveBasis();
     setSeekDisplay(0, "0:00", currentTrack.duration || "0:00", false);
-    const buffered = nextFile?.track===currentTrack && nextFile.blob;
-    nextFile?.controller.abort();
+    const warm = nextFile?.track===currentTrack ? nextFile : null;
+    if (!warm) nextFile?.controller.abort();
     nextFile=null;
-    if (buffered) playBuffered(buffered,position);
+    if (warm?.blob) playBuffered(warm.blob,position);
     else {
         startAudio(position);
-        rescueTimer=setTimeout(rescuePlayer,3500);
+        if (warm) void rescuePlayer(warm);
+        else rescueTimer=setTimeout(rescuePlayer,3500);
     }
     updateAllPlayerUI();
     prefetchQueueWindow(idx);
@@ -1424,6 +1458,15 @@ function chooseQueuedTrack(index) {
 // Skip only a confirmed failure when another track has actually been
 // prepared. Never remove anything from saved playlists or search results.
 function nextPlayable(index) {
+    if (isRadio() && (readyAudio(queue[index])?.via === "unavailable" || failedSequence.has(queue[index]?.video_id))) {
+        let fallback = -1;
+        for (let i=index+1; i<queue.length; i++) {
+            if (failedSequence.has(queue[i].video_id) || readyAudio(queue[i])?.via === "unavailable") continue;
+            if (readyAudio(queue[i])?.id) return i;
+            if (fallback < 0) fallback = i;
+        }
+        return fallback < 0 ? index : fallback;
+    }
     let candidate = index;
     for (let n=0; n<queue.length && candidate<queue.length; n++) {
         const track = queue[candidate];
@@ -1552,6 +1595,47 @@ function waveKey(track) {
     return track.wave_key || track.video_id;
 }
 
+// An impression is not a play. Keep it out of listening time and learning.
+function openingKey(mode) {
+    return "melora:first:v1:" + document.body.dataset.profile + ":" + mode;
+}
+function recentOpenings(mode) {
+    try {
+        const rows = JSON.parse(localStorage.getItem(openingKey(mode)));
+        return Array.isArray(rows) ? rows.filter(r=>typeof r?.artist==="string" && r.key).slice(-8) : [];
+    } catch { return []; }
+}
+function rememberOpening(track) {
+    if (!document.body.dataset.profile || !track) return;
+    const rows = recentOpenings(waveMode);
+    const key = waveKey(track);
+    if (rows.at(-1)?.key === key) return;
+    rows.push({key, artist:track.artist || ""});
+    try { localStorage.setItem(openingKey(waveMode),JSON.stringify(rows.slice(-8))); } catch {}
+}
+function varyOpening(tracks, mode) {
+    const recent = recentOpenings(mode).reverse();
+    if (!recent.length || tracks.length < 2) return tracks;
+    const cost = t => {
+        const i = recent.findIndex(r=>r.key===waveKey(t));
+        const j = recent.findIndex(r=>r.artist.toLowerCase()===(t.artist||"").toLowerCase());
+        return (i<0 ? 0 : 20-i) + (j<0 ? 0 : 8-j);
+    };
+    // Move one song forward. Keep the ranking of all others, including
+    // the two discovery slots between liked tracks.
+    let best = tracks, score = cost(tracks[0]);
+    for (let i=1; score && i<tracks.length; i++) {
+        const t = tracks[i];
+        if (cost(t)>=score) continue;
+        const order = [t,...tracks.slice(0,i),...tracks.slice(i+1)];
+        if (spacedWaveTail([],order).length!==order.length) continue;
+        if (order[0].artist===order[1].artist && tracks.some(x=>x.artist!==t.artist)) continue;
+        if (tracks[i-1].artist===tracks[i+1]?.artist) continue;
+        best=order; score=cost(t);
+    }
+    return best;
+}
+
 const waveModes = document.getElementById("wave-modes");
 
 function syncTrackWave() {
@@ -1648,7 +1732,7 @@ function spacedWaveTail(prefix, tail) {
     return result;
 }
 
-async function fetchWaveTracks(existing, stillCurrent, mode = waveMode, seed = waveSeed, mood = null, size = RADIO_LIMIT) {
+async function fetchWaveTracks(existing, stillCurrent, mode = waveMode, seed = waveSeed, mood = null, size = RADIO_LIMIT, opening = false) {
     if (window.flushListening) {
         await Promise.race([window.flushListening(), new Promise(resolve => setTimeout(resolve, 350))]);
         if (!stillCurrent()) return null;
@@ -1667,6 +1751,7 @@ async function fetchWaveTracks(existing, stillCurrent, mode = waveMode, seed = w
     }
     for (const id of failedSequence) excluded.add(id);
     const recentArtists = [...history.values()];
+    if (opening) recentArtists.push(...recentOpenings(mode).map(row=>row.artist));
     let basis = "";
     try {
         for (let attempt = 0; attempt < 3 && stillCurrent(); attempt++) {
@@ -1793,7 +1878,7 @@ function extendWave(refreshTail = false) {
     return request;
 }
 
-async function loadWave(autoPlay = false, refresh = false, mode = waveMode, seed = waveSeed) {
+async function loadWave(autoPlay = false, refresh = false, mode = waveMode, seed = waveSeed, replacePreview = false) {
     cancelSearch();
     currentMode = "wave";
     activePlaylistId = null;
@@ -1820,14 +1905,16 @@ async function loadWave(autoPlay = false, refresh = false, mode = waveMode, seed
         renderWaveModes();
     }
     const previous = [];
-    if (refresh && !switching && queueOrigin === "wave") {
+    if (refresh && !replacePreview && !switching && queueOrigin === "wave") {
         // The visible tracks should carry more recency than the unseen queue tail.
         const upcoming = queue.slice(currentIndex + 1, currentIndex + 6);
         previous.push(...queue.slice(0, currentIndex), ...queue.slice(currentIndex + 6), ...upcoming.reverse());
     }
     if (currentTrack) previous.push(currentTrack);
     let replaced = false;
-    const request = fetchWaveTracks(previous, stillCurrent, mode, seed, null, RADIO_LIMIT - Number(!autoPlay && !!currentTrack)).then(data => {
+    const keepPlaying = !autoPlay && !!currentTrack && !replacePreview;
+    const opening = !keepPlaying && mode !== "track";
+    const request = fetchWaveTracks(previous, stillCurrent, mode, seed, null, RADIO_LIMIT - Number(keepPlaying), opening).then(data => {
         if (!data || !stillCurrent()) return;
         const newTracks = data.tracks.filter(track => track.video_id !== currentTrack?.video_id);
         if (!newTracks.length) {
@@ -1849,17 +1936,20 @@ async function loadWave(autoPlay = false, refresh = false, mode = waveMode, seed
         queueOrigin = "wave";
         syncSearchExitButtons();
         wavePast = [];
-        queue = newTracks;
-        window.meloraWaveApplied?.(data.learning, newTracks, data.taste);
+        waveDrops = 0;
+        queue = opening ? varyOpening(newTracks,mode) : newTracks;
+        if (opening) rememberOpening(queue[0]);
+        window.meloraWaveApplied?.(data.learning, queue, data.taste);
         replaced = true;
         if (autoPlay) {
             playAt(0);
-        } else if (currentTrack) {
+        } else if (keepPlaying) {
             queue = [currentTrack, ...newTracks];
             currentIndex = 0;
         } else {
             currentIndex = 0;
             currentTrack = queue[0];
+            setSeekDisplay(0,"0:00",currentTrack.duration || "0:00",false);
             updateAllPlayerUI();
         }
         updateWaveBasis();
@@ -1884,6 +1974,13 @@ async function loadWave(autoPlay = false, refresh = false, mode = waveMode, seed
         return replaced;
     }
     return false;
+}
+
+function refreshSyncedWave() {
+    if (queueOrigin!=="wave" || waveMode==="track" || pendingMode || waveAdvance) return;
+    if (currentMode==="wave" && (currentTrack ? untouchedWave() : !!waveRequest)) {
+        void loadWave(false,true,waveMode,null,true);
+    } else if (currentTrack) refreshWaveAfterLike();
 }
 
 function refreshWaveAfterLike() {

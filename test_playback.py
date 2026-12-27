@@ -153,6 +153,16 @@ class MiniPlayback(unittest.TestCase):
                 r = self.client.post(path,json=dict(video_id="q:Band - Song",artist="Band",title="Song",duration="3:00"),headers=self.headers)
                 self.assertEqual(r.json(), {"id":"sc_track_2","via":"hls"})
 
+    def test_progressive_after_hls_failure_skips_preview(self):
+        self.mock("soundcloud_matches",return_value=["sc_track_1","sc_track_2"])
+        preview = main.Response("#EXTM3U\n#EXTINF:30,\npreview\n#EXT-X-ENDLIST")
+        with patch.object(main.soundcloud_hls,"prepare",side_effect=[preview,OSError()]), \
+                patch.object(main,"_probe_direct",side_effect=lambda vid,track: vid.startswith("sc_track_")) as probe:
+            response = self.client.post("/api/prepare",json=dict(video_id="q:Band - Song",
+                artist="Band",title="Song",duration="3:00"),headers=self.headers)
+            self.assertEqual(response.json(), {"id":"sc_track_2","via":"direct"})
+            self.assertNotIn("sc_track_1",[c.args[0] for c in probe.call_args_list])
+
     def test_missing_duration_and_collaboration(self):
         rows = [dict(id="1",title="Song",artists=["Band"],duration=180),
                 dict(id="2",title="Song",artists=["Band"],duration=30),

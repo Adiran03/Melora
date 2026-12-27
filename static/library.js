@@ -53,9 +53,10 @@
         }
         if (currentMode==="playlists" && changes.some(k=>k.startsWith("playlist"))) await openPlaylistsDrawer();
         if (id!==profile) return;
-        if ((!start || currentTrack) && changes.some(k=>["votes","wave_feedback","learning_exclusions"].includes(k))) {
+        if (changes.some(k=>["votes","wave_feedback","learning_exclusions","listening_tracks",
+                "taste_history","wave_history","sonic_features"].includes(k))) {
             if (savedWave) savedWave.refresh=true;
-            if (queueOrigin==="wave" && currentTrack) refreshWaveAfterLike();
+            refreshSyncedWave();
         }
         if (find("account-dialog").open) window.refreshLibraryStats?.();
     }
@@ -141,7 +142,8 @@
             panel.open=false;input.value="";message.textContent="";render();
             if (task) await task;
             if (id && profile===id) await run("start");
-        } else if (connected) await run("sync");
+        } else if (task) await task;
+        else if (connected) await run("sync");
     };
     find("sync-form").onsubmit=e=>{
         e.preventDefault();
