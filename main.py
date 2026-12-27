@@ -359,7 +359,13 @@ def api_match_soundcloud(artist: str = "", title: str = "", duration: str = ""):
     return {"id": matches[0] if matches else "", "alternatives": matches[1:]}
 
 
-@app.get("/api/radio.m3u8")
+@app.api_route("/api/play", methods=["GET","HEAD"])
+def play_catalog(request: Request, artist: str, title: str, duration: str = ""):
+    # A .m3u8 suffix can force HLS demuxing even after a redirect to MP3.
+    return native_recording(request, artist, title, duration, resolve=True)
+
+
+@app.api_route("/api/radio.m3u8",methods=["GET","HEAD"])
 def native_recording(request: Request, artist: str, title: str, duration: str = "", resolve: bool = False):
     # Give WebKit one stable, authenticated URL during the original play gesture.
     if resolve:
@@ -941,7 +947,7 @@ def check_catalog():
             req = Request({"type":"http","method":"GET","headers":[]})
             req.state.audio_key = "probe"
             try:
-                redirect = native_recording(req, artist, title, duration, resolve=True)
+                redirect = play_catalog(req, artist, title, duration)
                 from urllib.parse import parse_qs
                 location = urlsplit(redirect.headers["location"])
                 resolved = parse_qs(location.query)["id"][0]

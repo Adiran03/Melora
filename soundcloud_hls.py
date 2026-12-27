@@ -190,7 +190,7 @@ def for_player(result, request):
     return Response(text, media_type=result.media_type, headers={"Cache-Control":"private, no-store"})
 
 
-@router.get("/playlist")
+@router.api_route("/playlist", methods=["GET","HEAD"])
 def playlist(request: APIRequest, id: str = "", refresh: bool = False):
     match = re.fullmatch(r"sc_track_([0-9]{1,20})", id)
     if not match:
@@ -201,7 +201,7 @@ def playlist(request: APIRequest, id: str = "", refresh: bool = False):
     raise HTTPException(502, "Поток SoundCloud недоступен")
 
 
-@router.get("/part/{ref}")
+@router.api_route("/part/{ref}", methods=["GET","HEAD"])
 def part(ref: str, request: APIRequest):
     with _lock:
         item = _segments.get(ref)

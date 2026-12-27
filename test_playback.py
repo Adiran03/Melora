@@ -126,8 +126,11 @@ class MiniPlayback(unittest.TestCase):
     def test_catalog_direct(self):
         self.mock("soundcloud_matches",return_value=[])
         key = self.url.split("media=")[1]
-        url = "/api/radio.m3u8?artist=Band&title=Song&duration=3:00&resolve=1"
+        url = "/api/play?artist=Band&title=Song&duration=3:00"
         self.assertEqual(self.client.get(url).status_code,401)
+        head = self.client.head(url+"&media="+key, headers={"Origin":"null"})
+        self.assertEqual(head.status_code,200)
+        self.assertEqual(head.headers["content-type"],"audio/mpeg")
         response = self.client.get(url+"&media="+key,headers={"Range":"bytes=0-1","Origin":"null"})
         self.assertEqual(response.status_code,206)
         self.assertEqual(response.content,self.data[:2])
@@ -137,7 +140,7 @@ class MiniPlayback(unittest.TestCase):
     def test_catalog_fallback(self):
         self.mock("soundcloud_matches",return_value=["sc_track_1","sc_track_2"])
         key = self.url.split("media=")[1]
-        url = "/api/radio.m3u8?artist=Band&title=Song&duration=3:00&resolve=1&media="+key
+        url = "/api/play?artist=Band&title=Song&duration=3:00&media="+key
         def manifest(ident, **kw):
             return main.Response("#EXTM3U\n#EXTINF:"+("30" if ident=="1" else "180")+
                     ",\n/api/soundcloud/hls/part/test\n#EXT-X-ENDLIST", media_type="application/vnd.apple.mpegurl")

@@ -149,7 +149,7 @@ async def guard(request, call_next, measured):
         origin = request.headers.get("origin")
         expected = ORIGIN or str(request.base_url).rstrip("/")
         stream = request.method in ("GET","HEAD") and (
-            path == "/api/stream" or path in ("/api/soundcloud/hls/playlist", "/api/radio.m3u8", "/api/cover.jpg")
+            path in ("/api/stream", "/api/play", "/api/soundcloud/hls/playlist", "/api/radio.m3u8", "/api/cover.jpg")
             or path.startswith("/api/soundcloud/hls/part/"))
         if origin and origin != expected and not (stream and origin=="null"):
             return JSONResponse({}, status_code=403)

@@ -953,7 +953,7 @@ function startAudio(position = 0, changed = false) {
         nativeManifest = "/api/radio.m3u8?" + params;
         // Keep the original iOS play gesture while the server selects the
         // verified stream. hls.js recovery always requests an HLS playlist.
-        audio.src = nativeManifest + "&resolve=1";
+        audio.src = "/api/play?" + params;
         playAudio();
         return;
     }
