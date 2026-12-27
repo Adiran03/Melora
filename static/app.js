@@ -801,10 +801,20 @@ async function rescuePlayer(warm) {
             if (blob) return playBuffered(blob,resumePosition);
         }
         const id=alternateStreamId || track.video_id;
-        const source=id.startsWith("sc_track_") ? {id,via:preferDirectStream===id?"direct":"hls"} :
-            await requestJson("/api/resolve",{method:"POST",headers:{"Content-Type":"application/json"},
-                signal,body:JSON.stringify(track)});
-        const blob=await mobileFile(track,source,signal);
+        let blob;
+        if (nativeLookup && !playbackRecorded) {
+            // /resolve joins the same in-flight lookup as the stalled player.
+            // Give the desktop stream its own chance, using the playback pool
+            // instead of the slower prefetch pool. Abort on play, pause or skip.
+            blob=await fetchAudioFile(track,signal).then(file=>file.blob).catch(()=>null);
+            if (signal.aborted) return;
+        }
+        if (!blob) {
+            const source=id.startsWith("sc_track_") ? {id,via:preferDirectStream===id?"direct":"hls"} :
+                await requestJson("/api/resolve",{method:"POST",headers:{"Content-Type":"application/json"},
+                    signal,body:JSON.stringify(track)});
+            blob=await mobileFile(track,source,signal);
+        }
         if (controller===fileRescue && request===playRequestId && playbackWanted &&
             offlinePosition===null && buffering && currentTrack===track)
             playBuffered(blob,playbackRecorded ? checkpoint() : resumePosition);
@@ -1344,7 +1354,7 @@ function playAt(idx, afterUnavailable = false, position = 0, automatic = false) 
     else {
         startAudio(position);
         if (warm) void rescuePlayer(warm);
-        else rescueTimer=setTimeout(rescuePlayer,3500);
+        else rescueTimer=setTimeout(rescuePlayer,nativeLookup ? 2200 : 3500);
     }
     updateAllPlayerUI();
     prefetchQueueWindow(idx);
