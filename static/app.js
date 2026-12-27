@@ -429,25 +429,9 @@ function showCustomDialog({ title, placeholder = "", text = "", isPrompt = false
 
 // Only prepare a short moving window. A late reply cannot mutate a new queue.
 const preparedAudio = new WeakMap();
-// The search list collapses duplicates, but the second result can still
-// supply the same recording without a fresh artist/title search.
-const searchStreams = new Map();
-function recordingKey(t) {
-    return [t.artist,t.title].map(s=>String(s||"").normalize("NFKC").toLowerCase()
-        .replace(/[^\p{L}\p{N}]+/gu,"")).join(":");
-}
 function durationSeconds(value) {
     const match = /^(\d+):([0-5]\d)$/.exec(value || "");
     return match ? Number(match[1])*60+Number(match[2]) : 0;
-}
-function rememberSearchStreams(tracks) {
-    for (const t of tracks) {
-        if (!/^sc_track_\d{1,20}$/.test(t.video_id) || durationSeconds(t.duration) < 45) continue;
-        const key = recordingKey(t);
-        if (key.startsWith(":") || key.endsWith(":")) continue;
-        searchStreams.set(key,{id:t.video_id, seconds:durationSeconds(t.duration)});
-        if (searchStreams.size > 80) searchStreams.delete(searchStreams.keys().next().value);
-    }
 }
 const unavailableWave = new Map();
 let lastWarm = 0;
@@ -968,9 +952,7 @@ function recoverPlayback() {
         }
         // A preloaded SC fallback may have expired while queued.
         if (alternateStreamId.startsWith("sc_track_") && !currentTrack.video_id.startsWith("sc_track_")
-                && (readyAudio(currentTrack)?.id === alternateStreamId ||
-                    searchStreams.get(recordingKey(currentTrack))?.id === alternateStreamId)) {
-            searchStreams.delete(recordingKey(currentTrack));
+                && readyAudio(currentTrack)?.id === alternateStreamId) {
             preparedAudio.delete(currentTrack);
             alternateStreamId = "";
             recoveryAttempts = 0;
@@ -1369,11 +1351,6 @@ function playAt(idx, afterUnavailable = false, position = 0, automatic = false) 
     if (!afterUnavailable) waveSkips = 0;
     const ready = readyAudio(queue[idx]);
     if (ready?.id && ready.id !== queue[idx].video_id) alternateStreamId = ready.id;
-    if (!ready?.id && !queue[idx].video_id.startsWith("sc_track_")) {
-        const known = searchStreams.get(recordingKey(queue[idx]));
-        if (known && Math.abs(known.seconds-durationSeconds(queue[idx].duration)) <= 2)
-            alternateStreamId = known.id;
-    }
     preferDirectStream = ready?.via === "direct" ? ready.id : "";
     lastWarm = 0;
     recoveryAttempts = 0;
@@ -1732,7 +1709,7 @@ function spacedWaveTail(prefix, tail) {
     return result;
 }
 
-async function fetchWaveTracks(existing, stillCurrent, mode = waveMode, seed = waveSeed, mood = null, size = RADIO_LIMIT, opening = false) {
+async function fetchWaveTracks(existing, stillCurrent, mode = waveMode, seed = waveSeed, mood = null, size = RADIO_LIMIT) {
     if (window.flushListening) {
         await Promise.race([window.flushListening(), new Promise(resolve => setTimeout(resolve, 350))]);
         if (!stillCurrent()) return null;
@@ -1751,7 +1728,6 @@ async function fetchWaveTracks(existing, stillCurrent, mode = waveMode, seed = w
     }
     for (const id of failedSequence) excluded.add(id);
     const recentArtists = [...history.values()];
-    if (opening) recentArtists.push(...recentOpenings(mode).map(row=>row.artist));
     let basis = "";
     try {
         for (let attempt = 0; attempt < 3 && stillCurrent(); attempt++) {
@@ -1914,7 +1890,7 @@ async function loadWave(autoPlay = false, refresh = false, mode = waveMode, seed
     let replaced = false;
     const keepPlaying = !autoPlay && !!currentTrack && !replacePreview;
     const opening = !keepPlaying && mode !== "track";
-    const request = fetchWaveTracks(previous, stillCurrent, mode, seed, null, RADIO_LIMIT - Number(keepPlaying), opening).then(data => {
+    const request = fetchWaveTracks(previous, stillCurrent, mode, seed, null, RADIO_LIMIT - Number(keepPlaying)).then(data => {
         if (!data || !stillCurrent()) return;
         const newTracks = data.tracks.filter(track => track.video_id !== currentTrack?.video_id);
         if (!newTracks.length) {
@@ -2983,7 +2959,6 @@ async function executeSearch(q, resetHistory = true, typed = false) {
         const entries = Object.values(results);
         const pending = entries.includes(null);
         const available = entries.filter(Boolean);
-        rememberSearchStreams(results.soundcloud?.tracks || []);
         if (!pending && !available.length) {
             container.textContent = "Поиск временно недоступен";
             return;

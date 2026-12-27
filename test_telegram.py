@@ -61,10 +61,20 @@ class Integration(unittest.TestCase):
             self.assertEqual(c.post("/api/playlists",json={"name":"Test"},headers=a).status_code,200)
             self.assertEqual(c.get("/api/likes",headers=b).json()["tracks"],[])
             self.assertEqual(c.get("/api/playlists",headers=b).json()["playlists"],[])
+            token=tg.db.profile_database.set(tg.path_for(profile["active"]))
+            try:
+                tg.db.save_wave_neighbors({track["video_id"]:[["Peer","Similar song",15]]})
+            finally:
+                tg.db.profile_database.reset(token)
             backup = c.get("/api/telegram/save",headers=a).json()["copy"]
             self.assertEqual(c.post("/api/telegram/session",json={"initData":signed(18),"copy":backup}).status_code,409)
             tg.ready.clear()
             tg.root = tg.root / "cold"
             a = login(11,backup)
+            token=tg.db.profile_database.set(tg.path_for(profile["active"]))
+            try:
+                self.assertEqual(tg.db.wave_neighbors()[track["video_id"]],[["Peer","Similar song",15]])
+            finally:
+                tg.db.profile_database.reset(token)
             self.assertEqual(c.get("/api/likes",headers=a).json()["tracks"][0]["title"],"Test")
             self.assertEqual(c.get("/api/playlists",headers=a).json()["playlists"][0]["name"],"Test")

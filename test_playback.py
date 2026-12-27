@@ -109,7 +109,7 @@ class MiniPlayback(unittest.TestCase):
             started.set()
             release.wait(3)
             return {"via":"direct", "id":t.video_id}
-        with patch.object(main, "_race_sources",side_effect=find) as race, ThreadPoolExecutor(2) as pool:
+        with patch.object(main, "_desktop_source",side_effect=find) as race, ThreadPoolExecutor(2) as pool:
             first=pool.submit(main._prepare_audio, track)
             self.assertTrue(started.wait(1))
             shared = next(iter(main._resolving.values()))
@@ -122,6 +122,33 @@ class MiniPlayback(unittest.TestCase):
                 self.assertEqual(first.result(), second.result())
             self.assertEqual(race.call_count,1)
             self.assertFalse(main._resolving)
+
+    def test_desktop_recording_has_priority(self):
+        track = main.TrackModel(video_id="q:Band - Song",artist="Band",title="Song",duration="3:00")
+        with patch.object(main,"_probe_direct",return_value=True), patch.object(engine,"soundcloud_matches") as search:
+            self.assertEqual(main._prepare_audio(track), {"via":"direct", "id":track.video_id})
+            search.assert_not_called()
+
+    def test_preflight_prefers_better_mp3_and_retains_working_fallback(self):
+        alt="https://example.test/other.mp3"
+        engine.get_candidate_stream_urls.return_value=[self.source,alt]
+        song=main.TrackModel(video_id="q:Band - Song",artist="Band",title="Song",duration="3:00")
+        for second,wanted in [(320,alt),(128,self.source),(None,self.source)]:
+            def open_copy(url,extra_headers,timeout):
+                if url==alt and not second:
+                    raise OSError()
+                response=self.origin(url,extra_headers,timeout)
+                response.headers["Content-Length"]=str(180*125*(second if url==alt else 128))
+                return response
+            engine.open_url_stream.side_effect=open_copy
+            engine.remember_stream.reset_mock()
+            self.assertTrue(main._probe_direct(song.video_id,song))
+            engine.remember_stream.assert_called_once_with(song.video_id,wanted,song.duration)
+
+    def test_mismatched_playlist_durations(self):
+        for length,expected in [(30,False),(83,False),(178,True),(183,True),(255,False)]:
+            body=main.Response(f"#EXTM3U\n#EXTINF:{length},\n/audio\n#EXT-X-ENDLIST")
+            self.assertEqual(main._full_playlist(body,"3:00"),expected)
 
     def test_catalog_direct(self):
         self.mock("soundcloud_matches",return_value=[])

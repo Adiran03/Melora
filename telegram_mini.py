@@ -44,7 +44,7 @@ log = logging.getLogger("uvicorn.error")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 TABLES = ("appearance", "search_history", "playback_total", "likes", "dislikes",
           "sonic_features", "wave_feedback", "learning_exclusions", "listening_tracks",
-          "taste_history", "wave_history", "playlists", "playlist_tracks", "wave_seed_rotation","library_replica")
+          "taste_history", "wave_history", "playlists", "playlist_tracks", "wave_seed_rotation","wave_neighbors","library_replica")
 
 
 def validate(raw):
@@ -86,7 +86,12 @@ def snapshot():
     with db.get_conn() as conn:
         conn.execute("BEGIN")
         rows = {table: [tuple(row) for row in conn.execute("SELECT * FROM " + table)] for table in TABLES}
+    # Keep the desktop's related-recording cache over a cold start. It is
+    # disposable and must never crowd out the user's actual library.
     data = zlib.compress(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode(), 3)
+    if len(data)>3300000:
+        rows.pop("wave_neighbors",None)
+        data = zlib.compress(json.dumps(rows,ensure_ascii=False,separators=(",",":")).encode(),3)
     return {"copy": base64.b64encode(sign(profile, data) + data).decode()}
 
 

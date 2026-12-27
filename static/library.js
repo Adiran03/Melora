@@ -11,10 +11,11 @@
         input=find("sync-pin"), action=find("sync-action"), stop=find("sync-stop");
     let profile="", connected=false, task=null, timer, expires=0, disconnectUntil=0, again=false;
     const raw=window.fetch.bind(window);
-    let lastSaved="";
+    let lastSaved="", retryStatus=false;
     async function call(op, body={}) {
         const response=await raw("/api/library/"+op,{method:"POST",headers:{"X-Melora-Profile":profile,
-            "Content-Type":"application/json"},body:JSON.stringify(body)});
+            "Content-Type":"application/json"},body:JSON.stringify(body),
+            signal:AbortSignal.timeout(op==="status"?10000:30000)});
         if (!response.ok) throw Object.assign(Error(),{status:response.status});
         return response.json();
     }
@@ -32,7 +33,7 @@
     }
     function schedule(ms) {
         clearTimeout(timer);
-        if (profile && (connected || expires>Date.now()) && (!document.hidden || !audio.paused))
+        if (profile && (connected || retryStatus || expires>Date.now()) && (!document.hidden || !audio.paused))
             timer=setTimeout(()=>run("sync"),ms);
     }
     async function refresh(changes, start) {
@@ -77,7 +78,7 @@
                 if (mode==="stop") {
                     await call("stop");
                     if (profile!==id) return;
-                    connected=false;render();
+                    retryStatus=false;connected=false;render();
                     message.textContent="Связь отключена. Копии библиотеки сохранены.";
                     return;
                 }
@@ -97,6 +98,7 @@
                 if (!connected || mode==="start") {
                     const status=await call("status");
                     if (profile!==id) return;
+                    retryStatus=false;
                     connected=status.connected;
                     render();
                     if (!connected) {
@@ -110,6 +112,7 @@
                 display.hidden=true;expires=0;
                 const result=await call("sync");
                 if (profile!==id) return;
+                state.textContent="Включена";
                 const time=new Date().toLocaleTimeString("ru-RU",{hour:"2-digit",minute:"2-digit"});
                 message.textContent="Синхронизировано в "+time;
                 if (mini && result.revision!==lastSaved) {
@@ -120,16 +123,18 @@
             } catch(error) {
                 if(profile!==id) return;
                 if(error.status===403) {
+                    retryStatus=false;
                     connected=false;render();
                     message.textContent="Проверь, что на ПК и в Telegram один аккаунт. Получи новый код.";
                 } else {
+                    if(!connected && (mode==="start" || mode==="sync")) retryStatus=true;
                     state.textContent="Нет связи";
                     message.textContent="Локальные данные сохранены. Попробуй ещё раз.";
                 }
             } finally {
                 action.disabled=stop.disabled=false;
                 task=null;
-                if (id===profile) schedule(again?450:expires?3500:30000);
+                if (id===profile) schedule(again?450:expires?3500:retryStatus?10000:30000);
                 again=false;
             }
         })();
@@ -138,7 +143,7 @@
     window.libraryStart=async id=>{
         if (!id || id!==profile) {
             clearTimeout(timer);
-            profile=id||"";connected=false;expires=0;display.hidden=true;
+            profile=id||"";connected=false;retryStatus=false;expires=0;display.hidden=true;
             panel.open=false;input.value="";message.textContent="";render();
             if (task) await task;
             if (id && profile===id) await run("start");
@@ -172,6 +177,6 @@
         const id=document.body.dataset.profile||"";
         if (profile!==id) void window.libraryStart(id);
     }).observe(document.body,{attributes:true,attributeFilter:["data-profile"]});
-    document.addEventListener("visibilitychange",()=>{if(connected||expires)run("sync");});
+    document.addEventListener("visibilitychange",()=>{if(connected||expires||retryStatus)run("sync");});
     window.addEventListener("online",()=>{if(profile)run("start");});
 })();

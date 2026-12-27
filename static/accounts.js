@@ -112,19 +112,22 @@
         }
         for (const [key,item] of pendingTime) {
             if (item.profile !== active) continue;
-            const milliseconds = Math.min(30000, item.milliseconds);
-            item.milliseconds -= milliseconds;
-            if (!item.milliseconds) pendingTime.delete(key);
-            const pending = fetch("/api/listening-time", {
-                method:"POST", keepalive:true,
-                headers:{"Content-Type":"application/json","X-Melora-Profile":item.profile},
-                body:JSON.stringify({milliseconds, track:item.track, wave:item.wave})
-            }).then(response => {
-                if (response.status >= 500) throw new Error();
-            }).catch(() => {
+            pendingTime.delete(key);
+            const pending = (async()=>{
+                while (item.milliseconds>0 && active===item.profile) {
+                    const milliseconds=Math.min(30000,item.milliseconds);
+                    const response=await fetch("/api/listening-time", {
+                        method:"POST", keepalive:true,
+                        headers:{"Content-Type":"application/json","X-Melora-Profile":item.profile},
+                        body:JSON.stringify({milliseconds, track:item.track, wave:item.wave})
+                    });
+                    if (!response.ok) throw new Error();
+                    item.milliseconds-=milliseconds;
+                }
+            })().catch(() => {
                 if (active !== item.profile) return;
                 const retry = pendingTime.get(key) || {...item, milliseconds:0};
-                retry.milliseconds += milliseconds;
+                retry.milliseconds += item.milliseconds;
                 pendingTime.set(key,retry);
             });
             saving = Promise.all([saving,pending]).then(() => {});
@@ -231,7 +234,7 @@
             // Retries, stalls and automatic failover are not music preferences.
             if (!playbackRecorded) {
                 if (startedAt !== null && performance.now() - startedAt < 2000 &&
-                    !recoveryAttempts && !playbackLookup && offlinePosition === null &&
+                    !recoveryAttempts && offlinePosition === null &&
                     navigator.onLine && readyAudio(currentTrack)?.via !== "unavailable") sendVote(false);
                 return;
             }
@@ -255,6 +258,15 @@
     player.addEventListener("pause", () => { stalledAt = null; });
     player.addEventListener("seeking", () => { stalledAt = null; });
 
+    function playedSeconds(from,to) {
+        // iOS may suspend JS while the native element keeps playing. Count
+        // only intervals the media element actually rendered across a gap.
+        let total=0;
+        const ranges=player.played;
+        for(let i=0;i<ranges.length;i++)
+            total+=Math.max(0,Math.min(to,ranges.end(i))-Math.max(from,ranges.start(i)));
+        return total;
+    }
     function sampleTime() {
         const now = performance.now();
         const position = player.currentTime;
@@ -263,9 +275,10 @@
             const elapsed = (now - lastTick) / 1000;
             // Seek jumps must never be treated as listening, even with delayed events.
             if (delta > 0 && delta <= elapsed * Math.max(1,player.playbackRate) + 0.35) {
-                listening += Math.min(delta, 30) * 1000;
+                const heard=delta<=30 ? delta : playedSeconds(lastPosition,position);
+                listening += heard * 1000;
                 if (vote && !vote.sent && currentTrack === vote.track && observed.track.video_id === currentTrack.video_id) {
-                    vote.seconds += Math.min(delta, 30);
+                    vote.seconds += heard;
                     const goal = reactionGoal();
                     if (goal && vote.seconds >= goal) sendVote(true);
                 }
@@ -294,6 +307,11 @@
         if (observed && !player.seeking && !player.paused) sampleTime();
     });
     player.addEventListener("seeking", () => { lastPosition = null; });
+    document.addEventListener("visibilitychange",()=>{
+        if(observed && !player.seeking) sampleTime();
+        void saveListening();
+    });
+    window.addEventListener("online",saveListening);
     for (const event of ["emptied","pause","ended"]) player.addEventListener(event, finishSegment);
     window.addEventListener("pagehide", finishSegment);
     window.flushListening = saveListening;

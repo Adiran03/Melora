@@ -16,7 +16,7 @@ import sys
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed, TimeoutError as LookupTimeout
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as LookupTimeout
 from contextvars import copy_context
 from urllib.parse import urlencode
 from fastapi.responses import RedirectResponse
@@ -390,7 +390,11 @@ def _full_playlist(playlist, duration):
     if 0 < engine._parse_duration_sec(duration) <= 50 or b"#EXT-X-ENDLIST" not in playlist.body:
         return True
     parts = re.findall(rb"#EXTINF:(\d+(?:\.\d+)?)", playlist.body)
-    return not parts or sum(map(float, parts)) > 32
+    expected = engine._parse_duration_sec(duration)
+    if not parts:
+        return True
+    seconds = sum(map(float, parts))
+    return seconds > 32 and (not expected or abs(seconds-expected) <= max(6,expected*.04))
 
 
 @app.get("/api/artist/discography")
@@ -616,6 +620,8 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
     extra = {"Range": "bytes=0-" if tiny else rng} if rng else {}
     candidates = engine.get_candidate_stream_urls(video_id, artist, title, duration=duration, prefetch=probe)
     deadline = time.monotonic() + 5
+    expected = engine._parse_duration_sec(duration)
+    quality_choice = None
     range_error = None
 
     # Если сохранённый адрес устарел, ищем новый даже при наличии записи в кеше.
@@ -693,6 +699,16 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
                     headers=_range_headers(content_type,first,first+length-1,total)
                 if request.scope.get("method")=="HEAD":
                     return Response(status_code=status,headers=headers)
+                # Compare only verified MP3s already matched to the recording.
+                # Do not switch a running byte stream or transcode a low-rate file.
+                if probe and expected>=45 and not video_id.startswith("sc_track_"):
+                    kbps = (total*8/expected/1000 if total and content_type.startswith("audio/mpeg") else 0)
+                    if quality_choice and (kbps < quality_choice[0]+32 or kbps>345):
+                        continue
+                    if 48 <= kbps < 192 and not quality_choice and len(candidates)>1:
+                        quality_choice=(kbps,cand_url)
+                        deadline=min(deadline,time.monotonic()+1.1)
+                        continue
                 try:
                     engine.remember_stream(video_id, cand_url, duration)
                 except sqlite3.Error:
@@ -716,6 +732,12 @@ def _proxy_audio_stream(video_id: str, artist: str, title: str, request: Request
             finally:
                 if response is not None:
                     response.close()
+        if quality_choice:
+            try:
+                engine.remember_stream(video_id,quality_choice[1],duration)
+            except sqlite3.Error:
+                logger.warning("Could not cache audio source", exc_info=True)
+            return True
         if not range_error and rng in (None, "bytes=0-"):
             for url in tried:
                 try:
@@ -797,7 +819,7 @@ def resolve_recording(track: TrackModel):
         except LookupTimeout:
             raise HTTPException(504,"Истекло время проверки записи") from None
     try:
-        source = _race_sources(track)
+        source = _desktop_source(track)
         job.set_result(source)
         return source
     except Exception as exc:
@@ -808,20 +830,47 @@ def resolve_recording(track: TrackModel):
             _resolving.pop(key,None)
 
 
-def _race_sources(track):
+def _desktop_source(track):
+    # Desktop prefers a verified catalogue file. A faster match from another
+    # service must not replace it. Overlap only slow lookups, with a deadline.
     if not _resolve_slots.acquire(timeout=1):
         raise HTTPException(503,"Повтори запрос")
     jobs = []
+    deadline = time.monotonic() + 22
+
+    def submit(direct):
+        job = _resolve_pool.submit(copy_context().run, _catalog_source, track, direct)
+        jobs.append(job)
+        return job
+
+    def checked(job, timeout):
+        try:
+            return job.result(timeout=max(0, timeout))
+        except LookupTimeout:
+            if not job.done():
+                raise
+            return None
+        except (HTTPException, OSError, TransportError, ValueError, sqlite3.Error):
+            return None
+
     try:
-        for direct in (True, False):
-            jobs.append(_resolve_pool.submit(copy_context().run, _catalog_source, track, direct))
-        for job in as_completed(jobs, timeout=22):
+        primary = submit(True)
+        backup = None
+        try:
+            source = checked(primary, 2)
+        except LookupTimeout:
+            backup = submit(False)
             try:
-                source = job.result()
-            except (HTTPException, OSError, TransportError, ValueError, sqlite3.Error):
-                continue
-            if source:
-                return source
+                source = checked(primary, 10)
+            except LookupTimeout:
+                source = None
+        if source:
+            return source
+        source = checked(backup or submit(False), deadline-time.monotonic())
+        if source:
+            return source
+        if not primary.done():
+            raise LookupTimeout()
     except LookupTimeout:
         raise HTTPException(504,"Истекло время проверки записи") from None
     finally:

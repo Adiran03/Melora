@@ -2310,7 +2310,7 @@ def _duration_tolerance(seconds):
 def _stream_key(video_id, seconds):
     if video_id.startswith("sc_track_"):
         return video_id
-    return f"recording-v2:{seconds}:{video_id}"
+    return f"recording-v3:{seconds}:{video_id}"
 
 
 def _recording_title(title):
@@ -2566,13 +2566,14 @@ def get_candidate_stream_urls(
                             and not _recording_versions(title)):
                         longer.append((length, futures[future], _source_group(url), url))
                     continue
-                # Prefer the higher bitrate provider for equally close matches.
-                rank = (delta, _source_group(url) != "muzofond.fm")
+                # Catalogue times round differently. Treat +/- one second
+                # equally so the network response order cannot pick a version.
+                rank = (max(0,delta-1), _source_group(url) != "muzofond.fm", delta)
                 ranked[url] = min(rank, ranked.get(url, rank))
             if ranked:
-                if min(ranked.values()) <= (1, False) and any(_source_group(url) == "muzofond.fm" for url in ranked):
+                if min(ranked.values())[:2] == (0,False):
                     break
-                grace = .12 if min(ranked.values())[0] <= 1 else .4
+                grace = .45 if min(ranked.values())[0] <= 1 else .6
                 deadline = min(deadline, time.monotonic() + (1.5 if prefetch else grace))
     except FuturesTimeoutError:
         pass

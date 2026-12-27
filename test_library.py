@@ -109,6 +109,7 @@ class SyncTests(unittest.TestCase):
 
     def test_pairing(self):
         store=Store()
+        self.addCleanup(store.conn.close)
         with patch.object(gateway,"connection",store.open), TestClient(app) as c:
             uid=715
             profile=tg.profile_key({"id":uid})
