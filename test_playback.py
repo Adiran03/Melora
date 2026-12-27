@@ -99,6 +99,65 @@ class MiniPlayback(unittest.TestCase):
         self.assertFalse(main._full_playlist(clip,"3:18"))
         self.assertTrue(main._full_playlist(clip,"0:30"))
 
+    def test_catalog_direct(self):
+        self.mock("soundcloud_matches",return_value=[])
+        key = self.url.split("media=")[1]
+        url = "/api/radio.m3u8?artist=Band&title=Song&duration=3:00&resolve=1"
+        self.assertEqual(self.client.get(url).status_code,401)
+        response = self.client.get(url+"&media="+key,headers={"Range":"bytes=0-1","Origin":"null"})
+        self.assertEqual(response.status_code,206)
+        self.assertEqual(response.content,self.data[:2])
+        self.assertEqual(response.url.path,"/api/stream")
+        self.assertEqual(response.url.params["id"],"q:Band - Song")
+
+    def test_catalog_fallback(self):
+        self.mock("soundcloud_matches",return_value=["sc_track_1","sc_track_2"])
+        key = self.url.split("media=")[1]
+        url = "/api/radio.m3u8?artist=Band&title=Song&duration=3:00&resolve=1&media="+key
+        def manifest(ident, **kw):
+            return main.Response("#EXTM3U\n#EXTINF:"+("30" if ident=="1" else "180")+
+                    ",\n/api/soundcloud/hls/part/test\n#EXT-X-ENDLIST", media_type="application/vnd.apple.mpegurl")
+        with patch.object(main,"_probe_direct",return_value=False), patch.object(main.soundcloud_hls,"prepare",side_effect=manifest):
+            result = self.client.get(url, headers={"Origin":"null"})
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(result.url.params["id"],"sc_track_2")
+            self.assertIn("?media="+key, result.text)
+            for path in ("/api/prepare","/api/resolve"):
+                r = self.client.post(path,json=dict(video_id="q:Band - Song",artist="Band",title="Song",duration="3:00"),headers=self.headers)
+                self.assertEqual(r.json(), {"id":"sc_track_2","via":"hls"})
+
+    def test_missing_duration_and_collaboration(self):
+        rows = [dict(id="1",title="Song",artists=["Band"],duration=180),
+                dict(id="2",title="Song",artists=["Band"],duration=30),
+                dict(id="3",title="Song Live",artists=["Band"],duration=180)]
+        with patch.object(engine.soundcloud,"search_tracks",return_value=rows):
+            self.assertEqual(engine.soundcloud_matches("Band","Song",""),["sc_track_1"])
+            self.assertEqual(engine.soundcloud_matches("Band & Singer","Song","3:00"),["sc_track_1"])
+
+    def test_shortcut_scoped_add_only(self):
+        entry = main.tg.sessions[self.headers["X-Melora-Session"]]
+        data = {"key":"a"*64}
+        path = "/shortcuts/like"
+        link = "/api/shortcut/link"
+        track = dict(video_id="q:Band - Song",artist="Band",title="Song",duration="3:00")
+        self.assertEqual(self.client.post(link,json=data).status_code,401)
+        self.assertEqual(self.client.post(link,json=data,headers=self.headers).status_code,200)
+        entry.pop("current",None)
+        self.assertEqual(self.client.post(path,json=data).status_code,409)
+        self.assertEqual(self.client.post("/api/history",json=track,headers=self.headers).status_code,200)
+        self.assertEqual(self.client.post(path,json={"key":"b"*64}).status_code,403)
+        for _ in range(2):
+            entry.pop("last_action",None)
+            self.assertTrue(self.client.post(path,json={**data,"title":"Other"}).json()["ok"])
+        votes=self.client.get("/api/likes",headers=self.headers).json()["tracks"]
+        self.assertEqual([x["title"] for x in votes],["Song"])
+        other=self.client.post("/api/telegram/session",json={"initData":signed(687)}).json()
+        h={"X-Melora-Session":other["session"]}
+        self.assertEqual(self.client.post(link,json=data,headers=h).status_code,409)
+        self.assertEqual(self.client.get("/api/likes",headers=h).json()["tracks"],[])
+        self.client.post(link,json={"key":""},headers=self.headers)
+        self.assertEqual(self.client.post(path,json=data).status_code,403)
+
     def test_cover(self):
         from urllib.parse import quote
         url = "/api/cover.jpg?media=" + self.url.split("media=")[1] + "&src="

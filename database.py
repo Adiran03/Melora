@@ -503,7 +503,7 @@ def recently_played_tracks():
         )]
 
 
-def toggle_like(track: dict) -> bool:
+def toggle_like(track: dict, *, add_only=False) -> bool:
     vid = track["video_id"]
     sig = normalize_sig(track.get("artist", ""), track.get("title", ""))
     with get_conn() as conn:
@@ -515,6 +515,8 @@ def toggle_like(track: dict) -> bool:
                 matched_vid = r["video_id"]
                 break
         if matched_vid:
+            if add_only:
+                return True
             conn.execute("DELETE FROM likes WHERE video_id = ?", (matched_vid,))
             return False
         else:

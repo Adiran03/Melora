@@ -172,6 +172,7 @@ async def guard(request, call_next, measured):
             if len(calls) >= 300:
                 return JSONResponse({}, status_code=429)
             calls.append(now)
+            request.state.mini_session = entry
             scope = db.profile_database.set(path_for(profile))
             who = identity.set(entry["user"])
             try:

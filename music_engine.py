@@ -519,7 +519,7 @@ def _audius_search_tracks(query: str, liked_sigs: set, dis_filters: dict | None 
         return tracks
     try:
         q_enc = urllib.parse.quote(clean_q)
-        raw = _http_get(f"https://discoveryprovider.audius.co/v1/tracks/search?query={q_enc}&app_name=melora", timeout=4)
+        raw = _http_get(f"https://api.audius.co/v1/tracks/search?query={q_enc}&app_name=melora", timeout=4)
         data = json.loads(raw.decode("utf-8", errors="ignore"))
         for item in (data.get("data") or [])[:limit]:
             tid = item.get("id")
@@ -528,7 +528,9 @@ def _audius_search_tracks(query: str, liked_sigs: set, dis_filters: dict | None 
             artist = _clean_title((item.get("user") or {}).get("name") or "")
             if not tid or not _is_valid_full_track(title, artist, dur_sec, dis_filters, strict_artist_ban):
                 continue
-            stream_url = f"https://discoveryprovider.audius.co/v1/tracks/{tid}/stream?app_name=melora"
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+",str(tid)) or item.get("is_stream_gated"):
+                continue
+            stream_url = f"https://api.audius.co/v1/tracks/{tid}/stream?app_name=melora"
             art_obj = item.get("artwork") or {}
             thumb = art_obj.get("480x480") or art_obj.get("150x150") or ""
             vid_key = f"q:{artist} - {title}"
@@ -2351,8 +2353,8 @@ def _recording_candidates(rows, artist_key, title, seconds, groups=()):
         length = row.get("duration")
         if not soundcloud.TRACK_ID.fullmatch(track_id) or not isinstance(length, (int, float)):
             continue
-        delta = abs(length - seconds)
-        if not delta <= _duration_tolerance(seconds) or (length <= 31 < seconds):
+        delta = abs(length - seconds) if seconds else 0
+        if not delta <= _duration_tolerance(seconds) or (length <= 31 < seconds) or (not seconds and length < 45):
             continue
         credits = [name for name in (row.get("artists") or []) if isinstance(name, str)]
         if isinstance(row.get("artist"), str):
@@ -2363,6 +2365,8 @@ def _recording_candidates(rows, artist_key, title, seconds, groups=()):
         # duration alone or strip version labels (remix, sped up, live, etc.).
         simple = re.sub(r"\s*[\[(](?:official (?:audio|video)|prod\.? by [^)\]]+)[\])]\s*$",
                         "", track_title, flags=re.I)
+        if not seconds and not (official and _recording_title(simple) == wanted):
+            continue
         if official and (_recording_title(simple) == wanted or
                          _matches_recording(artist_key, wanted, [*credits,row.get("uploader")], simple)):
             yield (0, delta, track_id)
@@ -2404,13 +2408,20 @@ def soundcloud_matches(artist: str, title: str, duration: str):
     artist_key = _artist_key(artist_name)
     title_key = _search_key(_clean_title(title))
     seconds = _parse_duration_sec(duration)
-    if not artist_key or not title_key or not seconds:
+    if not artist_key or not title_key:
         return []
 
     query = f"{_search_key(artist_name)} {title_key}"
     rows = soundcloud.search_tracks(query, limit=30, playback=True)
     matches = list(_recording_candidates(rows, artist_key, title, seconds, {artist_key}))
-    if not matches:
+    partners = re.split(r"\s+(?:&|x|и|and)\s+", artist_name, flags=re.I)
+    if not matches and seconds and len(partners) > 1:
+        primary = _artist_key(partners[0])
+        matches.extend(_recording_candidates(rows, primary, title, seconds, {primary, artist_key}))
+        if not matches:
+            more = soundcloud.search_tracks(f"{_search_key(partners[0])} {title_key}", limit=30, playback=True)
+            matches.extend(_recording_candidates(more, primary, title, seconds, {primary, artist_key}))
+    if not matches and seconds:
         names = _release_credits(artist_name,title,seconds)
         groups = {artist_key}
         if names:

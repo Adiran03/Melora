@@ -65,3 +65,9 @@ body {height:100dvh}
 body.keyboard-open .top-pills,body.keyboard-open .bottom-dock {display:none!important}
 body.keyboard-open #drawer-panel {bottom:calc(6px + var(--keyboard-inset,0px));scroll-padding-bottom:12px}
 body.keyboard-open .center-stage {visibility:hidden}
+#shortcut-panel .shortcut-body{font-size:14px;line-height:1.45;padding:0 12px 12px}
+#shortcut-panel ol{padding-left:20px}
+#shortcut-panel li{margin:8px 0}
+.shortcut-actions{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+#shortcut-panel .profile-action{white-space:normal;height:auto;padding:9px 12px}
+#shortcut-manual{width:100%;margin-bottom:8px}

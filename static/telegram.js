@@ -115,6 +115,78 @@
             return landing("Нет соединения с Melora. Попробуй ещё раз.");
         }
     })();
+    window.miniReady.then(() => {
+        if (!session || !el("shortcut-panel")) return;
+        const storage = key + ":shortcut";
+        const audioPlayer = el("audio-player");
+        const note = el("shortcut-note"), manual = el("shortcut-manual");
+        let token = "", revision = 0, pending, checking = false;
+        const post = (part,data) => fetch("/api/shortcut/"+part, {
+            method:"POST", headers:{"Content-Type":"application/json"},body:JSON.stringify(data)
+        });
+        function playing() {
+            clearTimeout(pending);
+            if (!token) return;
+            pending = setTimeout(()=>{
+                const active = !audioPlayer.paused && !audioPlayer.ended && audioPlayer.readyState >= 2;
+                post("current",active ? currentTrack : null).catch(()=>{});
+            }, 200);
+        }
+        async function link(value) {
+            try {
+                if (!(await post("link",{key:value})).ok) throw Error();
+                token = value;
+                if (token) localStorage.setItem(storage,token);
+                else localStorage.removeItem(storage);
+                manual.value = "";
+                manual.hidden = true;
+                el("shortcut-enable").hidden = !!token;
+                el("shortcut-steps").hidden = !token;
+                note.textContent = token ? "" : "Ключ отключён";
+                playing();
+            } catch {
+                note.textContent = "Не удалось настроить кнопку. Проверь соединение и открой Melora снова.";
+            }
+        }
+        async function copy(value) {
+            try {
+                await navigator.clipboard.writeText(value);
+                note.textContent = "Скопировано";
+            } catch {
+                manual.hidden = false;
+                manual.value = value;
+                manual.select();
+                note.textContent = "Выдели и скопируй вручную";
+            }
+        }
+        el("shortcut-panel").ontoggle = () => { manual.value=""; manual.hidden=true; };
+        el("shortcut-enable").onclick = () => link(Array.from(crypto.getRandomValues(new Uint8Array(32)),
+            b=>b.toString(16).padStart(2,"0")).join(""));
+        el("shortcut-copy").onclick = () => copy(token);
+        el("shortcut-url").onclick = () => copy(location.origin+"/shortcuts/like");
+        el("shortcut-off").onclick = () => link("");
+        async function check() {
+            if (!token || document.hidden || checking || !window.refreshShortcutLikes) return;
+            checking = true;
+            try {
+                const response = await fetch("/api/shortcut/status");
+                if (!response.ok) return;
+                const data = await response.json();
+                if (revision !== data.revision) {
+                    await window.refreshShortcutLikes();
+                    revision = data.revision;
+                }
+            } catch {} finally { checking=false; }
+        }
+        for (const event of ["playing","pause","ended","emptied"]) audioPlayer.addEventListener(event,playing);
+        document.addEventListener("visibilitychange",check);
+        window.addEventListener("focus",check);
+        window.addEventListener("pageshow",check);
+        try {
+            const prior = localStorage.getItem(storage);
+            if (prior) link(prior);
+        } catch {}
+    });
     const info = document.createElement("p");
     info.className = "mini-info";
     info.textContent = "Melora для Telegram · Тестовая версия. Копия библиотеки сохраняется на устройстве.";

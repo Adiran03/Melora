@@ -59,6 +59,11 @@
         }
         if (find("account-dialog").open) window.refreshLibraryStats?.();
     }
+    window.refreshShortcutLikes = async () => {
+        await refresh(["votes"],false);
+        window.saveLibraryCopy?.();
+        if (connected) await run("sync");
+    };
     function run(mode) {
         if (!profile) return;
         if (task) {again=true; return task;}

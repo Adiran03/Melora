@@ -16,6 +16,10 @@ import sys
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as LookupTimeout
+from contextvars import copy_context
+from urllib.parse import urlencode
+from fastapi.responses import RedirectResponse
 import time
 from pathlib import Path
 
@@ -177,12 +181,85 @@ def api_wave_page(data: WaveRequest):
 
 
 @app.post("/api/history")
-def api_record_history(track: TrackModel, wave: bool = False):
+def api_record_history(track: TrackModel, request: Request, wave: bool = False):
     if wave:
         db.record_wave_play(track.model_dump())
     else:
         db.record_play(track.model_dump())
+    _shortcut_current(request, track)
     return {"ok": True}
+
+
+def _shortcut_current(request, track):
+    with tg.lock:
+        entry = request.state.mini_session
+        if track is None:
+            entry.pop("current", None)
+            return
+        seconds = engine._parse_duration_sec(track.duration) or 300
+        entry["current"] = (track.model_dump(), time.monotonic() + min(3600, seconds + 45))
+
+
+class ShortcutKey(BaseModel):
+    key: str
+
+
+@app.post("/api/shortcut/link")
+def link_shortcut(data: ShortcutKey, request: Request):
+    if data.key and not re.fullmatch(r"[a-f0-9]{64}",data.key):
+        raise HTTPException(400)
+    entry = request.state.mini_session
+    digest = sha256(data.key.encode()).digest() if data.key else None
+    with tg.lock:
+        if digest and any(s.get("shortcut") == digest and s["profile"] != entry["profile"]
+                          for s in tg.sessions.values()):
+            raise HTTPException(409)
+        for other in tg.sessions.values():
+            if other["profile"] == entry["profile"] and (other is entry or
+                    (digest and other.get("shortcut") == digest)):
+                other.pop("shortcut", None)
+        if digest:
+            entry["shortcut"] = digest
+    return {"enabled":bool(digest)}
+
+
+@app.post("/api/shortcut/current")
+def shortcut_current(request: Request, track: TrackModel | None = None):
+    _shortcut_current(request, track)
+    return {"ok":True}
+
+
+@app.get("/api/shortcut/status")
+def shortcut_status(request: Request):
+    return {"revision":request.state.mini_session.get("like_revision",0)}
+
+
+@app.post("/shortcuts/like")
+def shortcut_like(data: ShortcutKey):
+    # The shortcut is a single-purpose capability, never a Telegram session.
+    # Never accept a profile, song or desired like state from Shortcuts.
+    if not re.fullmatch(r"[a-f0-9]{64}",data.key):
+        raise HTTPException(403,"Проверь ключ Melora")
+    digest = sha256(data.key.encode()).digest()
+    with tg.lock:
+        entry = next((s for s in tg.sessions.values() if s.get("shortcut")==digest and
+                      s["expires"] > time.time()), None)
+        if not entry:
+            raise HTTPException(403,"Открой Melora в Telegram и проверь ключ")
+        current = entry.get("current")
+        if not current or current[1] <= time.monotonic():
+            raise HTTPException(409,"Сначала включи музыку")
+        if entry.get("last_action",0) > time.monotonic()-0.5:
+            raise HTTPException(429)
+        entry["last_action"] = time.monotonic()
+    scope = db.profile_database.set(tg.path_for(entry["profile"]))
+    try:
+        db.toggle_like(current[0], add_only=True)
+    finally:
+        db.profile_database.reset(scope)
+    with tg.lock:
+        entry["like_revision"] = entry.get("like_revision",0)+1
+    return {"ok":True}
 
 class WaveFeedback(BaseModel):
     reason: str | None = Field(default=None, max_length=2000)
@@ -283,8 +360,18 @@ def api_match_soundcloud(artist: str = "", title: str = "", duration: str = ""):
 
 
 @app.get("/api/radio.m3u8")
-def native_recording(request: Request, artist: str, title: str, duration: str):
+def native_recording(request: Request, artist: str, title: str, duration: str = "", resolve: bool = False):
     # Give WebKit one stable, authenticated URL during the original play gesture.
+    if resolve:
+        track = TrackModel(video_id="", artist=artist[:200], title=title[:250], duration=duration[:15])
+        source = resolve_recording(track)
+        params = {"id":source["id"], "media":getattr(request.state, "audio_key", "")}
+        if source["via"] == "direct":
+            params.update(artist=track.artist,title=track.title,duration=track.duration)
+            path = "/api/stream"
+        else:
+            path = "/api/soundcloud/hls/playlist"
+        return RedirectResponse(path + "?" + urlencode(params), status_code=307)
     for alt in engine.soundcloud_matches(artist[:200], title[:250], duration[:15])[:4]:
         playlist = soundcloud_hls.prepare(alt[9:], playback=True)
         if playlist is not None and _full_playlist(playlist, duration):
@@ -294,7 +381,7 @@ def native_recording(request: Request, artist: str, title: str, duration: str):
 
 def _full_playlist(playlist, duration):
     # The catalog may report full length while the CDN only offers a preview.
-    if engine._parse_duration_sec(duration) <= 50 or b"#EXT-X-ENDLIST" not in playlist.body:
+    if 0 < engine._parse_duration_sec(duration) <= 50 or b"#EXT-X-ENDLIST" not in playlist.body:
         return True
     parts = re.findall(rb"#EXTINF:(\d+(?:\.\d+)?)", playlist.body)
     return not parts or sum(map(float, parts)) > 32
@@ -643,6 +730,49 @@ def _probe_direct(video_id, track):
         return False
 
 
+_resolve_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="recording")
+_resolve_slots = threading.BoundedSemaphore(4)
+
+
+def _catalog_source(track, direct):
+    if direct:
+        vid = f"q:{track.artist} - {track.title}"
+        if _probe_direct(vid, track):
+            return {"id":vid, "via":"direct"}
+    else:
+        for alt in engine.soundcloud_matches(track.artist, track.title, track.duration)[:4]:
+            # Only hand out a stream once its first audio bytes were fetched.
+            manifest = soundcloud_hls.prepare(alt[9:])
+            if manifest and _full_playlist(manifest, track.duration):
+                return {"id":alt, "via":"hls"}
+
+
+@app.post("/api/resolve")
+def resolve_recording(track: TrackModel):
+    if not track.artist or not track.title or len(track.artist)+len(track.title)>490:
+        raise HTTPException(400,"Не хватает данных о записи")
+    if not _resolve_slots.acquire(timeout=1):
+        raise HTTPException(503,"Повтори запрос")
+    jobs = []
+    try:
+        for direct in (True, False):
+            jobs.append(_resolve_pool.submit(copy_context().run, _catalog_source, track, direct))
+        for job in as_completed(jobs, timeout=13):
+            try:
+                source = job.result()
+            except (HTTPException, OSError, TransportError, ValueError, sqlite3.Error):
+                continue
+            if source:
+                return source
+    except LookupTimeout:
+        raise HTTPException(504,"Истекло время проверки записи") from None
+    finally:
+        for job in jobs:
+            job.cancel()
+        _resolve_slots.release()
+    raise HTTPException(404,"Не найден полный поток этой записи")
+
+
 def _prepare_audio(track):
     vid = track.video_id
     if vid.startswith("sc_track_"):
@@ -655,8 +785,10 @@ def _prepare_audio(track):
         if track.duration and _probe_direct(alternate, track):
             return {"id": alternate, "via": "direct"}
     else:
-        if _probe_direct(vid, track):
-            return {"id": vid, "via": "direct"}
+        try:
+            return resolve_recording(track)
+        except HTTPException as error:
+            return {"via":"unavailable" if error.status_code == 404 else "busy"}
     if track.artist and track.title and track.duration:
         choices = [alt for alt in engine.soundcloud_matches(track.artist, track.title, track.duration)[:4] if alt != vid]
         for alt in choices:
@@ -779,7 +911,16 @@ def check_catalog():
             req = Request({"type":"http","method":"GET","headers":[]})
             req.state.audio_key = "probe"
             try:
-                result = native_recording(req, artist, title, duration)
+                redirect = native_recording(req, artist, title, duration, resolve=True)
+                from urllib.parse import parse_qs
+                location = urlsplit(redirect.headers["location"])
+                resolved = parse_qs(location.query)["id"][0]
+                if location.path == "/api/stream":
+                    probe = Request({"type":"http","method":"GET","headers":[(b"range",b"bytes=0-1")]})
+                    head = _proxy_audio_stream(resolved,artist,title,probe,duration)
+                    log.info("Mini playback direct%d=%d bytes=%s", i, head.status_code,head.headers.get("content-length"))
+                    continue
+                result = soundcloud_hls.playlist(req, resolved)
                 refs = re.findall(rb"/api/soundcloud/hls/part/([A-Za-z0-9_-]+)\?media=probe", result.body)
                 if refs:
                     segment = soundcloud_hls.part(refs[1 if len(refs)>1 and b"#EXT-X-MAP" in result.body else 0].decode(), req)
@@ -793,6 +934,11 @@ def check_catalog():
                 names = engine._release_credits(artist,title,seconds)
                 log.info("Mini playback sample%d rows=%d close=%d credits=%d matches=%d", i,
                          len(rows),close,len(names),len(engine.soundcloud_matches(artist,title,duration)))
+        tracks = engine._audius_search_tracks("RAC",set())
+        log.info("Mini playback audius=%d",len(tracks))
+        if tracks:
+            row = tracks[0]
+            log.info("Mini playback audiusAudio=%s",_probe_direct(row["video_id"], TrackModel(**row)))
         mood_tracks = engine.mood_mix("Для работы без слов",set())["tracks"]
         log.info("Mini playback focus=%d", len(mood_tracks))
         radio = engine.get_personalized_recommendations([], set(), recent_artists=[artist],

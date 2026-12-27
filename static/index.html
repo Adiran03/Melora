@@ -336,6 +336,27 @@
 <label><input type="checkbox" id="smart-level-enabled"> Выравнивание громкости</label>
 <p id="smart-fade-status" role="status">Работает только для готовых совместимых потоков.</p>
 </div></details>
+        <details id="shortcut-panel" class="profile-management">
+            <summary>Лайк с экрана блокировки</summary>
+            <div class="shortcut-body">
+                <p>На iPhone можно добавить отдельную кнопку через «Команды». Она сохраняет текущую песню, пока Melora играет в Telegram. Повторное нажатие оставляет лайк.</p>
+                <button id="shortcut-enable" class="profile-action" type="button">Создать ключ для iPhone</button>
+                <div id="shortcut-steps" hidden>
+                    <ol>
+                        <li>В «Командах» создай команду «Лайк Melora». Выбери «Получить содержимое URL» и вставь адрес.</li>
+                        <li>Раскрой параметры. Выбери метод POST, тело запроса JSON. Добавь текстовое поле <b>key</b> и вставь в него ключ. Храни его в секрете.</li>
+                        <li>Сохрани команду. Зажми экран блокировки, нажми «Настроить» и добавь элемент «Быстрая команда». Выбери «Лайк Melora».</li>
+                    </ol>
+                    <div class="shortcut-actions">
+                        <button class="profile-action" id="shortcut-url" type="button">Копировать адрес</button>
+                        <button class="profile-action" id="shortcut-copy" type="button">Копировать ключ</button>
+                    </div>
+                    <input id="shortcut-manual" aria-label="Скопируй вручную" readonly hidden>
+                    <button class="profile-action" id="shortcut-off" type="button">Отключить кнопку на этом устройстве</button>
+                </div>
+                <p id="shortcut-note" role="status"></p>
+            </div>
+        </details>
         <section class="appearance" aria-labelledby="color-heading">
             <div class="color-head">
                 <h3 id="color-heading">Оформление</h3>
@@ -402,9 +423,9 @@
         <button class="profile-icon" aria-label="Скрыть" id="dismiss-release">×</button>
     </aside>
     <audio id="audio-player" preload="none" playsinline></audio>
-    <script src="/static/telegram.js?v=5"></script>
+    <script src="/static/telegram.js?v=6"></script>
     <script src="/static/vendor/hls.light.min.js"></script>
-    <script src="/static/app.js?v=93"></script>
+    <script src="/static/app.js?v=94"></script>
     <script src="/static/sonic.js?v=2"></script>
     <script src="/static/mood.js?v=5"></script>
     <script src="/static/library.js"></script>
