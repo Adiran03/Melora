@@ -61,6 +61,44 @@ class SyncTests(unittest.TestCase):
             lib.checkpoint(path,merged)
             self.assertEqual(lib.checkpoint(path)[0],merged)
 
+    def test_batched_likes_keep_order_after_serialization(self):
+        names = ["Late", "Early", "Another", "Song"]
+        with local(self.phone):
+            for name in names:
+                db.toggle_like(track(name))
+            with db.get_conn() as c:
+                c.execute("UPDATE likes SET liked_at='2025-01-01 01:01:01'")
+        doc, _ = lib.checkpoint(self.phone)
+        lib.checkpoint(self.pc, lib.unpack(lib.pack(doc)))
+        with local(self.pc):
+            self.assertEqual([row["title"] for row in db.get_likes()], names[::-1])
+
+    def test_wave_reactions_during_sync(self):
+        song = track("Concurrent")
+        capture = lib.capture
+        writes = []
+
+        def listen(c):
+            snapshot = capture(c)
+            if not writes:
+                with local(self.phone):
+                    db.record_wave_play(song)
+                    db.record_feedback(song["artist"], song["title"], "wave", True)
+                    db.add_listening_time(9000, song, True)
+                writes.append(True)
+            return snapshot
+
+        with patch.object(lib, "capture", side_effect=listen) as scan:
+            doc, _ = lib.checkpoint(self.phone)
+            self.assertGreaterEqual(scan.call_count, 2)
+        self.assertEqual(doc, lib.checkpoint(self.phone)[0])
+        self.sync()
+        for path in (self.phone, self.pc):
+            with local(path):
+                self.assertEqual(len(db.wave_feedback()), 1)
+                self.assertEqual(db.profile_stats(path)["seconds"], 9)
+                self.assertIn(song["title"], [r["title"] for r in db.recently_played_tracks()])
+
     def test_merge_and_retry(self):
         for i,path in enumerate([self.pc,self.phone]):
             with local(path):

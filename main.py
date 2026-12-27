@@ -84,7 +84,16 @@ async def access(request: Request, call_next):
         limit = {"/api/telegram/session":4600000, "/pc-sync/exchange":7600000}.get(request.url.path,131072)
         if not size.isdecimal() or len(size)>9 or int(size)>limit:
             return JSONResponse({}, status_code=413)
-    response = await tg.guard(request, call_next, _measured)
+    try:
+        response = await tg.guard(request, call_next, _measured)
+    except sqlite3.OperationalError as error:
+        # These writes each use a single transaction. Only tell the client
+        # to retry a known rollback, never an ambiguous network failure.
+        if (request.method != "POST" or request.url.path not in
+                ("/api/history", "/api/listening-time", "/api/wave-feedback", "/api/sonic")
+                or getattr(error, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+            raise
+        response = JSONResponse({}, status_code=503, headers={"X-Melora-Rollback":"1"})
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cache-Control"] = ("private, max-age=600" if request.url.path == "/api/cover.jpg" and response.status_code == 200
@@ -908,14 +917,70 @@ def _prepare_audio(track):
     return {"via": "unavailable"}
 
 
+def _remember_recording(request, track, source):
+    with tg.lock:
+        key = (track.artist, track.title, track.duration or "")
+        choices = request.state.mini_session.setdefault("recordings", OrderedDict())
+        choices[key] = (time.monotonic()+150, source)
+        choices.move_to_end(key)
+        while len(choices)>8:
+            choices.popitem(last=False)
+
+
 @app.post("/api/prepare")
-def api_prepare(track: TrackModel):
+def api_prepare(track: TrackModel, request: Request):
     if not track.video_id or len(track.video_id) > 500 or not _probe_slots.acquire(blocking=False):
         return {"via": "busy"}
     try:
-        return _prepare_audio(track)
+        source = _prepare_audio(track)
+        if source.get("id") and not track.video_id.startswith("sc_track_"):
+            _remember_recording(request, track, source)
+        return source
     finally:
         _probe_slots.release()
+
+
+_packed_lock = threading.Lock()
+_packed_files = OrderedDict()
+_packing = {}
+
+
+def _mobile_audio(ref, seconds):
+    # WebKit may probe, reopen and seek in parallel with next-track prefetch.
+    # Keep only verified public bytes, never credentials or signed URLs.
+    key = (ref, seconds)
+    with _packed_lock:
+        now = time.monotonic()
+        for old in list(_packed_files):
+            if _packed_files[old][0] <= now:
+                del _packed_files[old]
+        if key in _packed_files:
+            _packed_files.move_to_end(key)
+            return _packed_files[key][1]
+        job = _packing.get(key)
+        owner = job is None
+        if owner:
+            _packing[key] = job = Future()
+    if not owner:
+        try:
+            return job.result(timeout=22)
+        except LookupTimeout:
+            raise HTTPException(504) from None
+    try:
+        packed = soundcloud_hls.playback_buffer(ref, seconds)
+        result = (packed.body, packed.media_type)
+        with _packed_lock:
+            _packed_files[key] = (time.monotonic()+150, result)
+            while len(_packed_files)>4 or sum(len(v[1][0]) for v in _packed_files.values())>20*1024*1024:
+                _packed_files.popitem(last=False)
+        job.set_result(result)
+        return result
+    except Exception as error:
+        job.set_exception(error)
+        raise
+    finally:
+        with _packed_lock:
+            _packing.pop(key, None)
 
 
 @app.post("/api/audio-buffer")
@@ -925,7 +990,8 @@ def api_audio_buffer(track: TrackModel):
     ref = re.fullmatch(r"sc_track_(\d{1,20})",track.video_id)
     if not ref:
         raise HTTPException(400)
-    return soundcloud_hls.playback_buffer(ref[1],engine._parse_duration_sec(track.duration))
+    data, mime = _mobile_audio(ref[1], engine._parse_duration_sec(track.duration))
+    return Response(data, media_type=mime)
 
 
 class WaveSoundCloud(BaseModel):
@@ -963,8 +1029,46 @@ def api_change_source(track: TrackModel):
     return {"changed": engine.change_stream_source(track.video_id, track.artist, track.title, track.duration or "")}
 
 
+def _mobile_stream(request, track):
+    raw = request.headers.get("range")
+    requested = re.fullmatch(r"bytes=(\d{0,18})-(\d{0,18})", raw or "", re.ASCII)
+    if raw and (not requested or not any(requested.groups())):
+        raise HTTPException(416)
+    key = (track.artist, track.title, track.duration)
+    with tg.lock:
+        choices = request.state.mini_session.setdefault("recordings", OrderedDict())
+        expiry, source = choices.get(key, (0, None))
+    if time.monotonic() >= expiry:
+        source = resolve_recording(track)
+        _remember_recording(request, track, source)
+    if source["via"] == "direct":
+        try:
+            return _proxy_audio_stream(source["id"], track.artist, track.title, request, track.duration)
+        except HTTPException as error:
+            if error.status_code != 416:
+                with tg.lock:
+                    choices.pop(key, None)
+            raise
+    ref = source["id"][9:]
+    try:
+        data, mime = _mobile_audio(ref, engine._parse_duration_sec(track.duration))
+    except HTTPException:
+        # Long tracks and playlists that cannot be remuxed retain native HLS.
+        params = urlencode({"id":source["id"], "media":getattr(request.state, "audio_key", "")})
+        return RedirectResponse("/api/soundcloud/hls/playlist.m3u8?"+params)
+    first, last = _interval(requested, len(data))
+    headers = _range_headers(mime, first, last, len(data))
+    if not requested:
+        del headers["Content-Range"]
+    body = b"" if request.method=="HEAD" else data[first:last+1]
+    return Response(body, status_code=206 if requested else 200, headers=headers)
+
+
 @app.api_route("/api/stream",methods=["GET","HEAD"])
-def api_stream_query(request: Request, id: str = "", artist: str = "", title: str = "", duration: str = ""):
+def api_stream_query(request: Request, id: str = "", artist: str = "", title: str = "", duration: str = "", mobile: bool = False):
+    if mobile and artist and title and not id.startswith("sc_track_"):
+        return _mobile_stream(request, TrackModel(video_id=id[:500], artist=artist[:200],
+                                                 title=title[:250], duration=duration[:15]))
     return _proxy_audio_stream(id, artist, title, request, duration)
 
 @app.get("/api/stream/{video_id:path}")
@@ -1032,7 +1136,7 @@ async def _check_player_routes():
                     ("Baby Cute","m3","1:42"))):
                 start = time.monotonic()
                 try:
-                    response = await client.get("/api/play",params=dict(media=key,artist=artist,title=title,duration=duration),
+                    response = await client.get("/api/stream",params=dict(media=key,mobile=1,artist=artist,title=title,duration=duration),
                                                 headers={"Origin":"null","Range":"bytes=0-1"})
                     response.raise_for_status()
                     elapsed = round(1000*(time.monotonic()-start))
@@ -1071,7 +1175,7 @@ async def _check_player_routes():
                         if (seek.status_code!=206 or data.content[250000:254096]!=seek.content
                                 or len(data.content)!=int(data.headers["content-length"])):
                             raise ValueError()
-                        log.info("Mini playback web%d direct=%d ms=%d bytes=%d",i,data.status_code,elapsed,len(data.content))
+                        log.info("Mini playback web%d file=%d ms=%d bytes=%d",i,data.status_code,elapsed,len(data.content))
                 except httpx.HTTPStatusError as err:
                     log.info("Mini playback web%d fail=%d",i,err.response.status_code)
                 except Exception as err:

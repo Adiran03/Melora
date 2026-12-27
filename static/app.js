@@ -1033,34 +1033,6 @@ function attachHls(manifest) {
     hls.attachMedia(audio);
 }
 
-async function resolveForPlayer(position) {
-    const lookup = new AbortController();
-    playbackLookup = lookup;
-    playbackWanted = true;
-    audio.pause();
-    audio.removeAttribute("src");
-    audio.load();
-    setBuffering(true);
-    guardPlayback();
-    const timeout = setTimeout(()=>lookup.abort(), 24500);
-    const source = await requestJson("/api/resolve", {
-        method:"POST", headers:{"Content-Type":"application/json"},
-        body: JSON.stringify({...currentTrack,duration:currentTrack.duration || ""}),
-        signal: lookup.signal
-    }).catch(()=>null);
-    clearTimeout(timeout);
-    if (lookup !== playbackLookup) return;
-    playbackLookup = null;
-    if (!playbackWanted) return;
-    if (source?.id) {
-        alternateStreamId = source.id === currentTrack.video_id ? "" : source.id;
-        preferDirectStream = source.via === "direct" ? source.id : "";
-        recoveryAttempts = 0;
-        return startAudio(position);
-    }
-    startAudio(position, true);
-}
-
 function startAudio(position = 0, changed = false) {
     nativeManifest = "";
     releaseLocalStream();
@@ -1071,18 +1043,15 @@ function startAudio(position = 0, changed = false) {
     const streamId = alternateStreamId || currentTrack.video_id;
     const url = buildStreamUrl({...currentTrack, video_id: streamId}) + (changed ? "&switch=" + Date.now() : "");
     const directFirst = preferDirectStream === streamId;
-    const needsLookup = !triedNative && !changed && !directFirst && !alternateStreamId &&
-        !streamId.startsWith("sc_track_") && Boolean(currentTrack.artist && currentTrack.title);
-    nativeLookup = nativeHls && needsLookup;
+    const needsLookup = !triedNative && !changed && !directFirst &&
+        (!alternateStreamId || readyAudio(currentTrack)?.id === alternateStreamId) &&
+        !currentTrack.video_id.startsWith("sc_track_") && Boolean(currentTrack.artist && currentTrack.title);
+    nativeLookup = needsLookup;
     if (needsLookup) {
         triedNative = true;
-        if (!nativeHls) return resolveForPlayer(position);
-        const {artist,title,duration=""} = currentTrack;
-        const params = new URLSearchParams({media:window.miniAudio,artist,title,duration:duration || ""});
-        nativeManifest = "/api/radio.m3u8?" + params;
-        // Keep the original iOS play gesture while the server selects the
-        // verified stream. hls.js recovery always requests an HLS playlist.
-        audio.src = "/api/play?" + params;
+        // Start on the tap, as on desktop. Keep the same media URL for
+        // WebKit's probe and subsequent requests for byte ranges.
+        audio.src = buildStreamUrl(currentTrack) + "&mobile=1";
         playAudio();
         return;
     }

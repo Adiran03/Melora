@@ -2,6 +2,7 @@
 import hashlib
 import json
 import secrets
+import sqlite3
 import time
 import zlib
 
@@ -158,6 +159,7 @@ def capture(c):
     actual=scan(c,ids)
     now=int(time.time()*1000)
     for t,rows in actual.items():
+        last_stamp = -1
         for key,row in rows.items():
             prev,base,counts=old[t].get(key,(0,None,{}))
             if row==base:
@@ -167,6 +169,12 @@ def capture(c):
                 for i,col in enumerate(COUNTERS[t]):
                     own[i]+=max(0,row[col]-(base[col] if base else 0))
             stamp=max(prev+1,now) if prev or saved else _stamp(t,row,now)
+            # SQLite timestamps only have second precision. Preserve insertion
+            # order across a batched sync even after JSON sorts the keys.
+            if t in ("votes", "wave_feedback") and row and (t != "votes" or row[0]=="like"):
+                if last_stamp // 1000 == stamp // 1000:
+                    stamp = min(stamp//1000*1000 + 999, max(stamp, last_stamp + 1))
+                last_stamp = stamp
             old[t][key]=[stamp,row,counts]
         for key,entry in list(old[t].items()):
             if entry[1] is not None and key not in rows:
@@ -195,7 +203,7 @@ def _apply(c,local,doc,ids):
         if t=="sonic_features":
             c.executemany("DELETE FROM sonic_features WHERE video_id=?",
                           [(v[1][0],) for k,v in local[t].items() if k not in doc[t] and v[1]])
-        for key,row in sorted(changes.items(),key=lambda x:doc[t][x[0]][0]):
+        for key,row in sorted(changes.items(),key=lambda x:(doc[t][x[0]][0], x[0])):
             prior=local[t].get(key,[0,None])[1]
             if t=="votes":
                 if prior:
@@ -238,12 +246,26 @@ def _apply(c,local,doc,ids):
 
 def checkpoint(path, remote=None):
     """No network inside SQLite transactions. Recapture edits made during the round trip."""
+    for attempt in range(5):
+        try:
+            return _checkpoint(path, remote, attempt == 4)
+        except sqlite3.OperationalError as error:
+            if attempt == 4 or getattr(error, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            # A play or vote committed since capture. Discard the stale WAL
+            # snapshot, never replay a counter against a partially merged doc.
+            time.sleep(.025 * (attempt + 1))
+
+
+def _checkpoint(path, remote, exclusive):
     with db.get_conn(path) as c:
-        c.execute("BEGIN IMMEDIATE")
+        init(c)
+        c.execute("BEGIN IMMEDIATE" if exclusive else "BEGIN")
         device,local,ids=capture(c)
         doc=merge(local,remote) if remote is not None else local
+        encoded=dump(doc)
         changed=_apply(c,local,doc,ids) if remote is not None else []
         c.execute("""INSERT INTO library_replica VALUES(1,?,?,?)
                      ON CONFLICT(id) DO UPDATE SET doc=excluded.doc,bindings=excluded.bindings
-                     WHERE doc<>excluded.doc OR bindings<>excluded.bindings""",(device,dump(doc),dump(ids)))
+                     WHERE doc<>excluded.doc OR bindings<>excluded.bindings""",(device,encoded,dump(ids)))
         return doc,changed

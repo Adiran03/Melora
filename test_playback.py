@@ -42,6 +42,61 @@ class MiniPlayback(unittest.TestCase):
         remote.geturl = lambda: url
         return remote
 
+    def test_mobile_prepared_recording_same_bytes(self):
+        song = dict(artist="Band", title="Song", video_id="q:test", duration="3:00")
+        url = self.url + "&mobile=1&artist=Band&title=Song&duration=3:00"
+        self.addCleanup(main._packed_files.clear)
+        source = {"via":"hls", "id":"sc_track_782"}
+        packed = main.Response(self.data, media_type="audio/mp4")
+        with patch.object(main, "_desktop_source", return_value=source) as pick, \
+                patch.object(main.soundcloud_hls, "playback_buffer", return_value=packed) as pack:
+            self.assertEqual(self.client.post("/api/prepare", headers=self.headers, json=song).json(),source)
+            self.assertEqual(self.client.head(url).headers["content-length"], str(len(self.data)))
+            for h, first, last in [("0-1",0,1), ("2-101",2,101), ("-20",len(self.data)-20,len(self.data)-1)]:
+                r = self.client.get(url, headers={"Range":"bytes="+h,"Origin":"null"})
+                self.assertEqual(r.status_code,206)
+                self.assertEqual(r.headers["content-range"], f"bytes {first}-{last}/{len(self.data)}")
+                self.assertEqual(r.content,self.data[first:last+1])
+            self.assertEqual(self.client.get(url, headers={"Range":"bytes=99999-"}).status_code,416)
+            self.assertEqual(self.client.get(url).content,self.data)
+            self.assertEqual(self.client.post("/api/audio-buffer", headers=self.headers,
+                                              json={**song,"video_id":source["id"]}).content, self.data)
+            pick.assert_called_once()
+            pack.assert_called_once()
+
+    def test_learning_from_native_player(self):
+        song = dict(artist="Band", title="Wave", video_id="q:Band - Wave", duration="2:00")
+        profile = self.client.get("/api/accounts", headers=self.headers).json()["active"]
+        def post(path, **data):
+            res = self.client.post("/api/"+path, headers=self.headers, json=data)
+            self.assertEqual(res.status_code, 200)
+            return res.json()
+        post("listening-time", track=song, wave=True, milliseconds=26000)
+        post("wave-feedback", artist="Band", title="Wave", source="related", enjoyed=True)
+        post("wave-feedback", artist="Other", title="Skip", source="artist", enjoyed=False)
+        self.assertFalse(post("wave-feedback", artist="Other", title="Browse", source="search", enjoyed=False)["recorded"])
+        post("sonic", track=song, offsets=[4], tags=[.2]*50, bpm=100, bass=.65, energy=.5)
+        db = main.db
+        scope = db.profile_database.set(main.tg.path_for(profile))
+        try:
+            ranker = engine.WaveRanker(db.wave_feedback())
+            self.assertIn(db.normalize_sig("Other","Skip"), ranker.skips)
+            self.assertNotIn(db.normalize_sig("Other","Browse"), ranker.skips)
+            self.assertGreater(ranker.discovery_target, 2/3)
+            seed = next(t for t in db.get_taste_seeds() if t["video_id"]==song["video_id"])
+            self.assertEqual(seed["wave_ms"],26000)
+            self.assertGreater(engine.SonicProfile({"band":[seed]}).fit(song), .9)
+        finally:
+            db.profile_database.reset(scope)
+
+    def test_mobile_direct_no_redirect(self):
+        url = self.url + "&mobile=1&artist=Band&title=Song"
+        with patch.object(main, "_desktop_source", return_value={"via":"direct","id":"q:Band - Song"}) as pick:
+            r = self.client.get(url, headers={"Range":"bytes=0-1"}, follow_redirects=False)
+            self.assertEqual((r.status_code, r.content), (206,self.data[:2]))
+            self.assertEqual(self.client.get(url).content, self.data)
+            pick.assert_called_once()
+
     def test_mobile_probe_and_seek(self):
         for self.status in (200, 206):
             for interval, start, end in [("0-1",0,2),("3-9270",3,9271),("8192-",8192,len(self.data))]:

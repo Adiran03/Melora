@@ -23,7 +23,7 @@ def current_database():
 
 @contextmanager
 def get_conn(path=None):
-    conn = sqlite3.connect(path if path is not None else current_database())
+    conn = sqlite3.connect(path if path is not None else current_database(), timeout=12)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
@@ -295,12 +295,19 @@ def save_cached_stream_url(track_key: str, stream_url: str):
     if "apple.com" in stream_url or "mzstatic.com" in stream_url:
         return
     with get_conn() as conn:
-        conn.execute(
-            """INSERT INTO stream_map (track_key, stream_url) VALUES (?, ?)
+        # A byte-range fetch must not wait behind a library merge to update
+        # this disposable cache. The in-memory resolver already holds the URL.
+        conn.execute("PRAGMA busy_timeout=50")
+        try:
+            conn.execute(
+                """INSERT INTO stream_map (track_key, stream_url) VALUES (?, ?)
                ON CONFLICT(track_key) DO UPDATE SET stream_url = excluded.stream_url, updated_at = CURRENT_TIMESTAMP
                WHERE stream_map.stream_url != excluded.stream_url OR stream_map.updated_at < datetime('now', '-1 hour')""",
-            (track_key, stream_url)
-        )
+                (track_key, stream_url)
+            )
+        except sqlite3.OperationalError as error:
+            if getattr(error, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
 
 def record_play(track: dict):
     vid = track.get("video_id")

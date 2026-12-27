@@ -63,7 +63,13 @@
         if (!session) await window.miniReady;
         const headers = new Headers(options.headers || input.headers);
         headers.set("X-Melora-Session", session);
-        const result = await original(input, {...options, headers});
+        let result = await original(input, {...options, headers});
+        if (result.status === 503 && result.headers.get("X-Melora-Rollback") === "1" &&
+                typeof options.body === "string" && !(input instanceof Request)) {
+            await new Promise(resolve => setTimeout(resolve, 350));
+            if (session === headers.get("X-Melora-Session") && !options.signal?.aborted)
+                result = await original(input, {...options, headers});
+        }
         if (result.status === 401) notice("Сессия истекла. Открой Melora заново из меню бота.");
         if (result.ok && /POST|DELETE|PUT/i.test(options.method || input.method || "") &&
             /^\/api\/(likes|dislikes|playlists|history|listening-time|wave-feedback|sonic|appearance|search-history|accounts\/community\/learning-track)\b/.test(url.pathname)) {

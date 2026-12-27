@@ -124,8 +124,8 @@
         return {bytes:await new Blob(parts).arrayBuffer(),offset:start-base};
     }
     async function readSample(url,start,signal){
+        if(decoded?.url===url) return {buffer:decoded.buffer,offset:start};
         if(url.startsWith("blob:")){
-            if(decoded?.url===url) return {buffer:decoded.buffer,offset:start};
             const file=await (await fetch(url,{signal})).blob();
             if(file.size>16*1024*1024 || audio.duration>420) return null;
             return {bytes:await file.arrayBuffer(),offset:start,cache:true};
@@ -137,6 +137,17 @@
         if(/mpegurl/i.test(head.headers.get("content-type"))) return hlsSample(head,start,signal);
         const size=Number(head.headers.get("content-range")?.split("/")[1]);
         head.body?.cancel().catch(()=>{});
+        // A remuxed MP4 needs its sample tables. Decode once, under the
+        // same duration and size limits as next-track preloading.
+        if(head.status===206 && size>0 && size<=10*1024*1024 && audio.duration<=420 &&
+                head.headers.get("content-type")?.startsWith("audio/mp4") && !navigator.connection?.saveData) {
+            const file=await range(0,size-1);
+            if(file.status!==206 || Number(file.headers.get("content-length"))!==size){
+                file.body?.cancel().catch(()=>{});
+                return null;
+            }
+            return {bytes:await file.arrayBuffer(),offset:start,cache:true};
+        }
         if(head.status!==206 || !size || !/audio\/(mpeg|mp3)/i.test(head.headers.get("content-type"))) return null;
         const perSecond=size/audio.duration;
         const from=Math.floor(Math.max(0,start-2)*perSecond);
