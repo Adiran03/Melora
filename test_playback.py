@@ -99,6 +99,30 @@ class MiniPlayback(unittest.TestCase):
         self.assertFalse(main._full_playlist(clip,"3:18"))
         self.assertTrue(main._full_playlist(clip,"0:30"))
 
+    def test_shared_preparation(self):
+        from threading import Event
+        from concurrent.futures import ThreadPoolExecutor
+        started = Event()
+        release = Event()
+        track = main.TrackModel(video_id="q:Band - Song",artist="Band",title="Song")
+        def find(t):
+            started.set()
+            release.wait(3)
+            return {"via":"direct", "id":t.video_id}
+        with patch.object(main, "_race_sources",side_effect=find) as race, ThreadPoolExecutor(2) as pool:
+            first=pool.submit(main._prepare_audio, track)
+            self.assertTrue(started.wait(1))
+            shared = next(iter(main._resolving.values()))
+            wait = shared.result
+            def joined(timeout):
+                release.set()
+                return wait(timeout)
+            with patch.object(shared,"result",side_effect=joined):
+                second=pool.submit(main.resolve_recording,track)
+                self.assertEqual(first.result(), second.result())
+            self.assertEqual(race.call_count,1)
+            self.assertFalse(main._resolving)
+
     def test_catalog_direct(self):
         self.mock("soundcloud_matches",return_value=[])
         key = self.url.split("media=")[1]

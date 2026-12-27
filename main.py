@@ -16,7 +16,7 @@ import sys
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as LookupTimeout
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, TimeoutError as LookupTimeout
 from contextvars import copy_context
 from urllib.parse import urlencode
 from fastapi.responses import RedirectResponse
@@ -732,6 +732,8 @@ def _probe_direct(video_id, track):
 
 _resolve_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="recording")
 _resolve_slots = threading.BoundedSemaphore(4)
+_resolve_lock = threading.Lock()
+_resolving = {}
 
 
 def _catalog_source(track, direct):
@@ -751,13 +753,41 @@ def _catalog_source(track, direct):
 def resolve_recording(track: TrackModel):
     if not track.artist or not track.title or len(track.artist)+len(track.title)>490:
         raise HTTPException(400,"Не хватает данных о записи")
+    # A tap on an item already being prepared must join that work, not start
+    # another round of requests. Keep database and cache scopes per profile.
+    key = (db.profile_database.get(),track.artist,track.title,track.duration)
+    with _resolve_lock:
+        job = _resolving.get(key)
+        if not job:
+            _resolving[key] = job = Future()
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        try:
+            return job.result(timeout=23)
+        except LookupTimeout:
+            raise HTTPException(504,"Истекло время проверки записи") from None
+    try:
+        source = _race_sources(track)
+        job.set_result(source)
+        return source
+    except Exception as exc:
+        job.set_exception(exc)
+        raise
+    finally:
+        with _resolve_lock:
+            _resolving.pop(key,None)
+
+
+def _race_sources(track):
     if not _resolve_slots.acquire(timeout=1):
         raise HTTPException(503,"Повтори запрос")
     jobs = []
     try:
         for direct in (True, False):
             jobs.append(_resolve_pool.submit(copy_context().run, _catalog_source, track, direct))
-        for job in as_completed(jobs, timeout=13):
+        for job in as_completed(jobs, timeout=22):
             try:
                 source = job.result()
             except (HTTPException, OSError, TransportError, ValueError, sqlite3.Error):
@@ -916,7 +946,7 @@ def check_catalog():
                 location = urlsplit(redirect.headers["location"])
                 resolved = parse_qs(location.query)["id"][0]
                 if location.path == "/api/stream":
-                    probe = Request({"type":"http","method":"GET","headers":[(b"range",b"bytes=0-1")]})
+                    probe = Request({"type":"http","method":"GET","headers":[(b"range",b"bytes=0-4095")]})
                     head = _proxy_audio_stream(resolved,artist,title,probe,duration)
                     log.info("Mini playback direct%d=%d bytes=%s", i, head.status_code,head.headers.get("content-length"))
                     continue
