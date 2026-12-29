@@ -3,8 +3,10 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import asyncio
 import community
+from guard import TrafficGuard
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 import base64
-import hmac
 import logging
 import os
 import re
@@ -51,7 +53,9 @@ class PanelAccess:
     """Local diagnostics only. The owner and remote directory roles never change."""
     def __init__(self, bot, token):
         self.bot = bot
-        self.key = hmac.digest(token.encode(), b"melora/local-panel/v1", "sha256")
+        # The bot credential never doubles as the key for desktop privileges.
+        self.sessions = {}
+        self.lock = threading.Lock()
         self.handles = {}
         self.confirmations = {}
         self.awaiting = None
@@ -108,18 +112,25 @@ class PanelAccess:
                    for c in await self.commands(uid))
 
     def ticket(self, uid):
-        # Proof of a confirmed Telegram login, never proof of a current grant.
-        value = f"{uid}.{int(time.time()) + 30*86400}"
-        return value + "." + hmac.digest(self.key, value.encode(), "sha256").hex()
+        now = int(time.time())
+        proof = f"{uid}.{now+86400}.{secrets.token_hex(32)}"
+        with self.lock:
+            while self.sessions and (len(self.sessions)>=4096 or next(iter(self.sessions.values()))[1]+86400<=now):
+                self.sessions.pop(next(iter(self.sessions)))
+            self.sessions[community.digest(proof)] = (uid, now)
+        return proof
 
-    def verify(self, ticket):
-        value, _, mac = ticket.rpartition(".")
-        if not secrets.compare_digest(mac, hmac.digest(self.key, value.encode(), "sha256").hex()):
-            raise HTTPException(403, "Invalid login")
-        uid, expires = map(int, value.split("."))
-        if expires <= time.time():
+    def verify(self, ticket, fresh=False):
+        with self.lock:
+            item = self.sessions.get(community.digest(ticket))
+        if not item or item[1]+(600 if fresh else 86400) <= time.time():
             raise HTTPException(403, "Login expired")
-        return uid
+        return item[0]
+
+    def revoke(self, uid):
+        with self.lock:
+            self.sessions = {key:v for key,v in self.sessions.items() if v[0]!=uid}
+        self.handles = {k:v for k,v in self.handles.items() if v!=uid}
 
     @staticmethod
     def private(message, sender):
@@ -147,7 +158,7 @@ class PanelAccess:
             except TelegramError:
                 text += "\nНе удалось проверить доступ. Попробуй позже."
             else:
-                text += ("\nПанель доступна. Войди заново через Telegram в Melora 0.1.55 или новее."
+                text += ("\nПанель доступна. Войди заново через Telegram в Melora 0.1.63 или новее."
                          if enabled else "\nДоступ к панели не выдан.")
         await message.reply_text(text, reply_markup=ReplyKeyboardRemove() if community.owner(sender.id) else None)
 
@@ -295,9 +306,10 @@ class PanelAccess:
         if not verified:
             result = "Не удалось подтвердить изменение. Повтори команду по ID."
         elif grant:
-            result = "Доступ выдан. Пользователю нужно заново войти через Telegram в Melora 0.1.55 или новее."
+            result = "Доступ выдан. Пользователю нужно заново войти через Telegram в Melora 0.1.63 или новее."
         else:
-            result = "Доступ отозван. В открытом приложении права отключатся в течение 90 секунд."
+            self.revoke(uid)
+            result = "Доступ отозван. Для нового доступа потребуется повторный вход."
         await cb.edit_message_text(f"Telegram ID {uid}\n{result}")
 
 
@@ -307,7 +319,6 @@ class Login:
     expires: float
     requested_by: int | None = None
     user: dict | None = None
-    panel_ticket: str | None = None
 
 
 class LoginRequests:
@@ -340,8 +351,8 @@ class LoginRequests:
         except Exception as error:
             log.warning("Community registration unavailable (%s)", type(error).__name__)
             sessions = {}
-        if login.panel_ticket:
-            sessions["panel_ticket"] = login.panel_ticket
+        if self.access:
+            sessions["panel_ticket"] = self.access.ticket(login.user["id"])
         return {"user": login.user, **sessions}
 
     async def offer(self, update, context):
@@ -394,18 +405,10 @@ class LoginRequests:
                     profile["avatar"] = photo
         except (TelegramError, TimeoutError):
             pass
-        ticket = None
-        if self.access and not community.owner(sender.id):
+        if self.access:
             self.access.remember(sender)
-            try:
-                async with asyncio.timeout(5):
-                    if await self.access.granted(sender.id):
-                        ticket = self.access.ticket(sender.id)
-            except (TelegramError, TimeoutError):
-                pass  # A permission lookup must not block ordinary sign-in.
         with self.lock:
             if login.expires > time.monotonic():
-                login.panel_ticket = ticket
                 login.user = profile
 
 
@@ -446,7 +449,7 @@ async def start_delivery(app, telegram, token):
     url = RENDER_ORIGIN + HOOK_PATH
     if origin != RENDER_ORIGIN or (info.url and info.url != url):
         raise RuntimeError("Проверь адрес сервиса и текущий вебхук Telegram.")
-    secret = hmac.digest(token.encode(), b"melora/telegram/webhook/v1", "sha256").hex()
+    secret = secrets.token_urlsafe(36)
     await telegram.bot.set_webhook(url=url, secret_token=secret, max_connections=4,
                                    allowed_updates=UPDATES, drop_pending_updates=False)
     if (await telegram.bot.get_webhook_info()).url != url:
@@ -506,6 +509,18 @@ app = FastAPI(title="Melora Telegram", lifespan=lifespan, docs_url=None, redoc_u
 
 
 app.include_router(community.router)
+app.add_middleware(TrafficGuard)
+_session_lock = threading.Lock()
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, error):
+    return JSONResponse({"detail":"Invalid request"}, status_code=422)
+
+
+@app.get("/health")
+def health():
+    return {"ready":True,"version":"0.1.63"}
 
 
 @app.post(HOOK_PATH)
@@ -547,10 +562,27 @@ async def panel_status(data: PanelCheck, response: Response):
     uid = access.verify(data.ticket)
     try:
         async with asyncio.timeout(6):
-            enabled = await access.granted(uid)
+            enabled = community.owner(uid) or await access.granted(uid)
     except (TimeoutError, TelegramError):
         raise HTTPException(503, "Role check unavailable") from None
-    return {"uid": uid, "enabled": enabled}
+    access.verify(data.ticket)
+    return {"uid": uid, "enabled": enabled, "owner": community.owner(uid)}
+
+
+@app.post("/sessions/revoke")
+@app.post("/sessions/erase")
+def revoke(data: PanelCheck, request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    access = app.state.bot.access
+    erase = request.url.path.endswith("/erase")
+    with _session_lock:
+        uid = access.verify(data.ticket,fresh=erase)
+        community.invalidate(uid,erase)
+        access.revoke(uid)
+        with app.state.bot.lock:
+            app.state.bot.pending = {k:v for k,v in app.state.bot.pending.items()
+                                     if v.requested_by != uid and (v.user or {}).get("id") != uid}
+    return {"ok":True,"erased":erase}
 
 
 class Claim(BaseModel):
@@ -567,7 +599,8 @@ def login(response: Response):
 @app.post("/login/status")
 def status(data: Claim, response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return app.state.bot.status(data.code, data.claim)
+    with _session_lock:
+        return app.state.bot.status(data.code, data.claim)
 
 if __name__ == "__main__":
     import getpass

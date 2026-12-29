@@ -23,7 +23,8 @@ LOCAL = os.getenv("MELORA_COMMUNITY_SQLITE", "")
 def connection():
     if DATABASE:
         import psycopg
-        conn = psycopg.connect(DATABASE, connect_timeout=6)
+        conn = psycopg.connect(DATABASE, connect_timeout=6, sslmode="verify-full",
+                               sslrootcert="system", options="-c statement_timeout=6000")
     elif LOCAL:
         conn = sqlite3.connect(LOCAL, timeout=6)
     else:
@@ -46,6 +47,9 @@ def initialize():
             digest TEXT PRIMARY KEY, uid BIGINT NOT NULL REFERENCES listeners(uid),
             scope TEXT NOT NULL, expires BIGINT NOT NULL)""")
         run("CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires)")
+        run("DELETE FROM sessions WHERE expires<=? OR expires>?",(int(time.time()),int(time.time())+7*86400))
+        if DATABASE:
+            run("REVOKE ALL ON listeners,sessions FROM PUBLIC")
 
 
 def digest(token):
@@ -63,13 +67,22 @@ def register(user):
         run("""INSERT INTO listeners(uid,handle,joined,last_login) VALUES(?,?,?,?)
                ON CONFLICT(uid) DO UPDATE SET handle=excluded.handle,last_login=excluded.last_login""",
             (uid, user.get("username") or "", now, now))
-        for scope, ttl in (("share", 90*86400), ("admin", 900)):
+        for scope, ttl in (("share", 7*86400), ("admin", 900)):
             if scope == "admin" and not owner(uid):
                 continue
             token = secrets.token_urlsafe(32)
             run("INSERT INTO sessions VALUES(?,?,?,?)", (digest(token), uid, scope, now + ttl))
             result[scope] = token
     return result
+
+
+def invalidate(uid, erase=False):
+    if not (DATABASE or LOCAL):
+        return
+    with connection() as run:
+        run("DELETE FROM sessions WHERE uid=?", (uid,))
+        if erase:
+            run("DELETE FROM listeners WHERE uid=?", (uid,))
 
 
 class Auth(BaseModel):
@@ -79,8 +92,9 @@ class Auth(BaseModel):
 
 def authorize(run, auth, response, scope):
     response.headers["Cache-Control"] = "no-store"
-    row = run("SELECT uid FROM sessions WHERE digest=? AND scope=? AND expires>?",
-              (digest(auth.token), scope, int(time.time()))).fetchone()
+    now = int(time.time())
+    row = run("SELECT uid FROM sessions WHERE digest=? AND scope=? AND expires>? AND expires<=?",
+              (digest(auth.token), scope, now, now + (900 if scope=="admin" else 7*86400))).fetchone()
     if not row or (scope == "admin" and not owner(row[0])):
         raise HTTPException(403, "Confirm login in Telegram")
     return row[0]
